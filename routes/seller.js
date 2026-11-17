@@ -7,6 +7,7 @@ import { loadSettings } from '../lib/orders.js';
 import { mapProfile, PROFILE_FIELD_MAP, PROFILE_REVERSE_MAP } from '../lib/profile.js';
 import { fetchOrders } from '../lib/orderQueries.js';
 import { adminDashboard } from '../lib/dashboard.js';
+import { sendProfileCompleteEmail, sendInBackground } from '../lib/mailer.js';
 
 const router = express.Router();
 router.use(requireAuth);
@@ -165,6 +166,15 @@ router.put(
     const justCompleted = markingComplete && existing.status !== 'complete';
 
     const result = await profileWithDefaults(userId);
+    if (justCompleted) {
+      sendInBackground(
+        sendProfileCompleteEmail({
+          to: req.user.email,
+          name: req.user.name,
+          businessName: profile.businessName,
+        }),
+      );
+    }
     res.json({ ...result, justCompleted, shipping_mode: profile.shippingMode });
   }),
 );

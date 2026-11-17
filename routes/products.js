@@ -5,8 +5,8 @@ import { requireAuth, requireCompleteProfile } from '../lib/auth.js';
 import { validators, str, requireFields } from '../lib/validate.js';
 import { parseShopifyCsv } from '../lib/csv.js';
 import { mapProduct, normalizeImages, slugify, productData, MAX_PRODUCT_IMAGES } from '../lib/products.js';
-import { getConnection, pushProduct, logSync } from '../lib/shopify.js';
 import { saveUploadedImage } from '../lib/uploads.js';
+import { getConnection, pushProduct, logSync } from '../lib/shopify.js';
 
 const router = express.Router();
 router.use(requireAuth);
@@ -166,25 +166,29 @@ router.post(
       include: { category: { select: { name: true } } },
     });
 
-    // Admin option: seller-added products go straight to the Shopify sales
-    // channel. A Shopify failure never blocks saving the product.
+    // The seller's product is created in Shopify right away, but never
+    // published to a sales channel: that stays an admin decision
+    // (Admin > Seller products > Publish to channel).
     let shopify = null;
     try {
       const connection = await getConnection();
-      if (connection?.publishSellerProducts) {
-        const result = await pushProduct(product, connection);
-        shopify = { ok: true, ...result };
+      if (connection) {
+        const result = await pushProduct(product, connection, { publish: false });
+        shopify = { ok: true, ...result, published: false };
         await logSync(
           'product_push',
           { created: 1 },
-          `Auto-pushed “${product.title}” (seller product)${
-            result.published ? ` to ${result.sales_channel}` : ''
-          }.`,
+          `Created “${product.title}” in Shopify, unpublished — waiting for an admin to publish it.`,
         );
       }
     } catch (err) {
+      // A Shopify problem must never lose the seller's product.
       shopify = { ok: false, error: err.message };
-      await logSync('product_push', { errors: [{ message: err.message }] }, err.message);
+      await logSync(
+        'product_push',
+        { errors: [{ message: err.message }] },
+        `Shopify create failed for “${product.title}”: ${err.message}`,
+      );
     }
 
     const saved = shopify?.ok
@@ -246,7 +250,40 @@ router.put(
       },
       include: { category: { select: { name: true } } },
     });
-    res.json({ product: mapProduct(product) });
+
+    // Keep the Shopify copy current when the seller edits a synced product.
+    // Publication is deliberately not touched: a seller edit must never
+    // publish or unpublish a listing — that stays with the admin.
+    let shopify = null;
+    if (product.shopifyProductId) {
+      try {
+        const connection = await getConnection();
+        if (connection) {
+          const result = await pushProduct(product, connection, { publish: false });
+          shopify = { ok: true, ...result };
+          await logSync(
+            'product_push',
+            { updated: 1 },
+            `Updated “${product.title}” on Shopify (publication unchanged).`,
+          );
+        }
+      } catch (err) {
+        shopify = { ok: false, error: err.message };
+        await logSync(
+          'product_push',
+          { errors: [{ message: err.message }] },
+          `Shopify update failed for “${product.title}”: ${err.message}`,
+        );
+      }
+    }
+
+    const saved = shopify?.ok
+      ? await prisma.product.findUnique({
+          where: { id: product.id },
+          include: { category: { select: { name: true } } },
+        })
+      : product;
+    res.json({ product: mapProduct(saved), shopify });
   }),
 );
 

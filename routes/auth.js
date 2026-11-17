@@ -10,7 +10,7 @@ import {
   verifyToken,
 } from '../lib/auth.js';
 import { validators, str, requireFields } from '../lib/validate.js';
-import { sendOtpEmail, isMailConfigured } from '../lib/mailer.js';
+import { sendOtpEmail, isMailConfigured, sendWelcomeEmail, sendInBackground } from '../lib/mailer.js';
 import { mapProfile } from '../lib/profile.js';
 
 const router = express.Router();
@@ -208,6 +208,9 @@ router.post(
         create: { userId: user.id },
       });
     });
+
+    // The account is usable from here, so this is the real "registered" moment.
+    sendInBackground(sendWelcomeEmail({ to: user.email, name: user.name }));
 
     res.json({ ok: true, verified: true, email: user.email });
   }),

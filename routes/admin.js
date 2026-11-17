@@ -6,6 +6,7 @@ import { ORDER_STATUSES, updateOrderStatus, createOrder } from '../lib/orders.js
 import { fetchOrders, attachEvents } from '../lib/orderQueries.js';
 import { adminDashboard } from '../lib/dashboard.js';
 import { mapProduct } from '../lib/products.js';
+import { sendPayoutEmail, sendInBackground } from '../lib/mailer.js';
 
 const router = express.Router();
 router.use(requireAuth, requireAdmin);
@@ -176,8 +177,16 @@ router.get(
     }
     if (seller !== 'all' && Number.isInteger(Number(seller))) where.sellerId = Number(seller);
     if (status !== 'all') where.status = String(status);
-    if (shopify === 'published') where.shopifyProductId = { not: null };
-    else if (shopify === 'unpublished') where.shopifyProductId = null;
+    // `waiting` = created in Shopify but not on a sales channel yet.
+    if (shopify === 'live') {
+      where.shopifyProductId = { not: null };
+      where.shopifyPublishedAt = { not: null };
+    } else if (shopify === 'waiting') {
+      where.shopifyProductId = { not: null };
+      where.shopifyPublishedAt = null;
+    } else if (shopify === 'none') {
+      where.shopifyProductId = null;
+    }
 
     const [products, sellers] = await Promise.all([
       prisma.product.findMany({
@@ -272,6 +281,28 @@ router.patch(
         reference: reference ? String(reference).slice(0, 120) : null,
       },
     });
+    // Tell the seller the money is on its way.
+    const [seller, order] = await Promise.all([
+      prisma.user.findUnique({
+        where: { id: payout.sellerId },
+        select: { name: true, email: true },
+      }),
+      prisma.order.findUnique({ where: { id: payout.orderId }, select: { orderNumber: true } }),
+    ]);
+    if (seller?.email) {
+      sendInBackground(
+        sendPayoutEmail({
+          to: seller.email,
+          name: seller.name,
+          payout: {
+            amount: num(payout.amount),
+            order_number: order?.orderNumber || `#${payout.orderId}`,
+            reference: payout.reference,
+          },
+        }),
+      );
+    }
+
     res.json({
       ok: true,
       payout: {

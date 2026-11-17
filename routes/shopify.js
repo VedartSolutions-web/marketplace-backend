@@ -1,7 +1,7 @@
 import express from 'express';
 import { prisma } from '../db.js';
 import { asyncHandler, ApiError } from '../lib/http.js';
-import { requireAuth, requireAdmin, requireCompleteProfile } from '../lib/auth.js';
+import { requireAuth, requireAdmin } from '../lib/auth.js';
 import {
   getConnection,
   getShopifySettings,
@@ -89,9 +89,6 @@ adminShopifyRouter.put(
 
     if (body.auto_import_orders !== undefined) {
       data.autoImportOrders = Boolean(body.auto_import_orders);
-    }
-    if (body.publish_seller_products !== undefined) {
-      data.publishSellerProducts = Boolean(body.publish_seller_products);
     }
     if (body.sales_channel !== undefined) {
       const channel = String(body.sales_channel || '').trim();
@@ -197,6 +194,8 @@ adminShopifyRouter.post(
     const updateLinked = req.body?.update_linked === true;
     // The admin catalogue's per-product button publishes even a draft listing.
     const forcePublish = req.body?.publish === true;
+    // A bulk refresh must not change which listings are live on a channel.
+    const pushOptions = forcePublish ? { publish: true } : updateLinked ? { publish: false } : undefined;
     const mode = ids.length ? 'selected' : updateLinked ? 'linked' : 'unsynced';
 
     let products;
@@ -234,7 +233,7 @@ adminShopifyRouter.post(
     const results = [];
     for (const product of products) {
       try {
-        const result = await pushProduct(product, connection, forcePublish ? { publish: true } : undefined);
+        const result = await pushProduct(product, connection, pushOptions);
         results.push({ ok: true, title: product.title, ...result });
       } catch (err) {
         results.push({ ok: false, title: product.title, error: err.message });
@@ -294,40 +293,8 @@ adminShopifyRouter.post(
 // ---------------------------------------------------------------------------
 // Seller: push their own product to the store configured in .env
 // ---------------------------------------------------------------------------
-export const sellerShopifyRouter = express.Router();
-sellerShopifyRouter.use(requireAuth, requireCompleteProfile);
-
-sellerShopifyRouter.post(
-  '/products/:id/push',
-  asyncHandler(async (req, res) => {
-    const connection = await getConnection();
-    if (!connection) {
-      throw new ApiError(
-        503,
-        'The marketplace has not configured Shopify yet. Please contact the Mechitrakar team.',
-        'SHOPIFY_NOT_CONFIGURED',
-      );
-    }
-    const product = await prisma.product.findFirst({
-      where: { id: Number(req.params.id), sellerId: req.user.id },
-    });
-    if (!product) throw new ApiError(404, 'Product not found.', 'NOT_FOUND');
-
-    try {
-      const result = await pushProduct(product, connection);
-      await logSync(
-        'product_push',
-        { created: 1 },
-        `Pushed “${product.title}” to Shopify${result.published ? ` and published to ${result.sales_channel}` : ''}.`,
-      );
-      res.json({ ok: true, ...result });
-    } catch (err) {
-      await rememberError(err.message);
-      await logSync('product_push', { errors: [{ message: err.message }] }, err.message);
-      throw err;
-    }
-  }),
-);
+// Sellers no longer push products themselves: everything goes through the
+// admin catalogue (Admin > Seller products), which owns the sales channel.
 
 // ---------------------------------------------------------------------------
 // Public: Shopify webhooks (HMAC verified, no session)

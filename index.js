@@ -9,11 +9,7 @@ import productRoutes from './routes/products.js';
 import sellerOrderRoutes from './routes/sellerOrders.js';
 import adminRoutes from './routes/admin.js';
 import integrationRoutes from './routes/integrations.js';
-import {
-  adminShopifyRouter,
-  sellerShopifyRouter,
-  webhookRouter,
-} from './routes/shopify.js';
+import { adminShopifyRouter, webhookRouter } from './routes/shopify.js';
 import { errorHandler, notFoundHandler } from './lib/http.js';
 import { normaliseShopDomain } from './lib/shopify.js';
 import { prisma, disconnect } from './db.js';
@@ -97,7 +93,6 @@ app.use('/api/admin/shopify', adminShopifyRouter);
 app.use('/api/admin', adminRoutes);
 // Public webhooks first: they authenticate with Shopify's HMAC, not a session.
 app.use('/api/shopify/webhooks', webhookRouter);
-app.use('/api/shopify', sellerShopifyRouter);
 app.use('/api/integrations', integrationRoutes);
 
 app.use('/api', notFoundHandler);

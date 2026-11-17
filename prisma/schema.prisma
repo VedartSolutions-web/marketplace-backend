@@ -144,6 +144,9 @@ model Product {
   shopifyVariantId String?   @map("shopify_variant_id")
   shopifySyncedAt  DateTime? @map("shopify_synced_at")
   shopifyLastError String?   @map("shopify_last_error")
+  /// When the listing went live on a Shopify sales channel. Null while the
+  /// product only exists in the store admin (sellers create unpublished rows).
+  shopifyPublishedAt DateTime? @map("shopify_published_at")
 
   seller    User         @relation(fields: [sellerId], references: [id], onDelete: Cascade)
   category  Category?    @relation(fields: [categoryId], references: [id], onDelete: SetNull)
