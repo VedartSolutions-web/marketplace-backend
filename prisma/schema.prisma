@@ -1,0 +1,294 @@
+// ---------------------------------------------------------------------------
+// Mechitrakar Marketplace — Prisma schema (single source of truth for the DB)
+//
+//   npm run db:migrate     # create/apply migrations (development)
+//   npm run db:deploy      # apply committed migrations (production)
+//   npm run db:seed        # demo data
+//
+// Table and column names stay snake_case so existing databases keep working.
+// ---------------------------------------------------------------------------
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id              Int       @id @default(autoincrement())
+  name            String
+  email           String    @unique
+  passwordHash    String    @map("password_hash")
+  role            String    @default("seller")
+  emailVerifiedAt DateTime? @map("email_verified_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  otps       EmailOtp[]
+  profile    SellerProfile?
+  products   Product[]
+  orderItems OrderItem[]
+  payouts    Payout[]
+
+  @@map("users")
+}
+
+model EmailOtp {
+  id         Int       @id @default(autoincrement())
+  userId     Int       @map("user_id")
+  email      String
+  purpose    String    @default("email_verification")
+  codeHash   String    @map("code_hash")
+  expiresAt  DateTime  @map("expires_at")
+  consumedAt DateTime? @map("consumed_at")
+  attempts   Int       @default(0)
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@map("email_otps")
+}
+
+model Category {
+  id        Int     @id @default(autoincrement())
+  name      String
+  slug      String  @unique
+  gstRate   Decimal @default(18) @map("gst_rate") @db.Decimal(5, 2)
+  sortOrder Int     @default(0) @map("sort_order")
+
+  products Product[]
+
+  @@map("categories")
+}
+
+model SellerProfile {
+  userId Int    @id @map("user_id")
+  status String @default("pending")
+
+  // Step 1 — business information
+  businessName    String? @map("business_name")
+  businessType    String? @map("business_type")
+  gstin           String?
+  pan             String?
+  businessAddress String? @map("business_address")
+  businessCity    String? @map("business_city")
+  businessState   String? @map("business_state")
+  businessPincode String? @map("business_pincode")
+
+  // Step 2 — seller / contact information
+  sellerName        String? @map("seller_name")
+  sellerPhone       String? @map("seller_phone")
+  sellerAltPhone    String? @map("seller_alt_phone")
+  sellerDesignation String? @map("seller_designation")
+
+  // Step 3 — shipping and pickup
+  shippingMode       String  @default("seller") @map("shipping_mode")
+  pickupContactName  String? @map("pickup_contact_name")
+  pickupAddress      String? @map("pickup_address")
+  pickupCity         String? @map("pickup_city")
+  pickupState        String? @map("pickup_state")
+  pickupPincode      String? @map("pickup_pincode")
+  pickupPhone        String? @map("pickup_phone")
+
+  // Step 4 — bank details
+  bankAccountName   String? @map("bank_account_name")
+  bankAccountNumber String? @map("bank_account_number")
+  bankIfsc          String? @map("bank_ifsc")
+  bankName          String? @map("bank_name")
+  bankUpi           String? @map("bank_upi")
+
+  // Step 5 — category wise default GST rates: { "<category_id>": 18 }
+  gstDefaults Json @default("{}") @map("gst_defaults")
+
+  packingKitRequested   Boolean   @default(false) @map("packing_kit_requested")
+  packingKitRequestedAt DateTime? @map("packing_kit_requested_at")
+  completedAt           DateTime? @map("completed_at")
+  createdAt             DateTime  @default(now()) @map("created_at")
+  updatedAt             DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("seller_profiles")
+}
+
+model Product {
+  id             Int      @id @default(autoincrement())
+  sellerId       Int      @map("seller_id")
+  categoryId     Int?     @map("category_id")
+  title          String
+  description    String?
+  handle         String?
+  vendor         String?
+  productType    String?  @map("product_type")
+  tags           String?
+  sku            String
+  price          Decimal  @default(0) @map("price") @db.Decimal(12, 2)
+  compareAtPrice Decimal? @map("compare_at_price") @db.Decimal(12, 2)
+  stock          Int      @default(0)
+  weightGrams    Int?     @map("weight_grams")
+  gstRate        Decimal  @default(18) @map("gst_rate") @db.Decimal(5, 2)
+  // The featured image buyers see in lists; always images[0] when images exist.
+  imageUrl       String?  @map("image_url")
+  // Ordered gallery: first entry is the featured image, the rest are extras.
+  images         String[] @default([])
+  status         String   @default("active")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @default(now()) @updatedAt @map("updated_at")
+
+  // Shopify mirror state (null until the product is pushed to a store)
+  shopifyProductId String?   @map("shopify_product_id")
+  shopifyVariantId String?   @map("shopify_variant_id")
+  shopifySyncedAt  DateTime? @map("shopify_synced_at")
+  shopifyLastError String?   @map("shopify_last_error")
+
+  seller    User         @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+  category  Category?    @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  orderItems OrderItem[]
+
+  @@unique([sellerId, sku])
+  @@index([sellerId, createdAt(sort: Desc)])
+  @@map("products")
+}
+
+model PlatformSetting {
+  id                     Int      @id @default(1)
+  platformFeePercent     Decimal  @default(5) @map("platform_fee_percent") @db.Decimal(5, 2)
+  mechitrakarShippingFee Decimal  @default(79) @map("mechitrakar_shipping_fee") @db.Decimal(10, 2)
+  freeShippingThreshold  Decimal  @default(999) @map("free_shipping_threshold") @db.Decimal(10, 2)
+  updatedAt              DateTime @default(now()) @updatedAt @map("updated_at")
+
+  @@map("platform_settings")
+}
+
+/// Single-row Shopify options for the marketplace store.
+/// Credentials live in backend/.env (SHOPIFY_* variables), never in the database.
+model ShopifyConnection {
+  // Where Shopify products land: a seller and a fallback category.
+  id         Int  @id @default(1)
+  sellerId   Int? @map("seller_id")
+  categoryId Int? @map("category_id")
+
+  autoImportOrders Boolean @default(true) @map("auto_import_orders")
+  /// When true, a product a seller adds is pushed to Shopify and published
+  /// to the sales channel below automatically.
+  publishSellerProducts Boolean @default(false) @map("publish_seller_products")
+  /// Publication (sales channel) name, e.g. "Online Store".
+  salesChannel String? @map("sales_channel")
+
+  lastSyncedAt DateTime? @map("last_synced_at")
+  lastError    String?   @map("last_error")
+  updatedAt    DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  @@map("shopify_connections")
+}
+
+model ShopifySyncLog {
+  id          Int      @id @default(autoincrement())
+  kind        String // products_import | product_push | orders_import | order_webhook | connection_test
+  status      String // success | partial | failed
+  message     String?
+  stats       Json?
+  createdCount Int     @default(0) @map("created_count")
+  updatedCount Int     @default(0) @map("updated_count")
+  skippedCount Int     @default(0) @map("skipped_count")
+  errorCount   Int     @default(0) @map("error_count")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@index([createdAt(sort: Desc)])
+  @@map("shopify_sync_logs")
+}
+
+model Order {
+  id               Int      @id @default(autoincrement())
+  orderNumber      String   @unique @map("order_number")
+  customerName     String   @map("customer_name")
+  customerEmail    String?  @map("customer_email")
+  customerPhone    String?  @map("customer_phone")
+  shippingAddress  Json     @default("{}") @map("shipping_address")
+  fulfillmentBy    String   @default("seller") @map("fulfillment_by")
+  status           String   @default("pending")
+  paymentStatus    String   @default("paid") @map("payment_status")
+  paymentMethod    String   @default("prepaid") @map("payment_method")
+  source           String   @default("website")
+  externalId       String?  @map("external_id")
+  subtotal         Decimal  @default(0) @db.Decimal(12, 2)
+  taxTotal         Decimal  @default(0) @map("tax_total") @db.Decimal(12, 2)
+  shippingTotal    Decimal  @default(0) @map("shipping_total") @db.Decimal(12, 2)
+  platformFeeTotal Decimal  @default(0) @map("platform_fee_total") @db.Decimal(12, 2)
+  total            Decimal  @default(0) @db.Decimal(12, 2)
+  sellerNetTotal   Decimal  @default(0) @map("seller_net_total") @db.Decimal(12, 2)
+  placedAt         DateTime @default(now()) @map("placed_at")
+  updatedAt        DateTime @default(now()) @updatedAt @map("updated_at")
+
+  items   OrderItem[]
+  events  OrderEvent[]
+  payouts Payout[]
+
+  @@index([placedAt(sort: Desc)])
+  @@index([status])
+  @@index([source])
+  @@map("orders")
+}
+
+model OrderItem {
+  id           Int      @id @default(autoincrement())
+  orderId      Int      @map("order_id")
+  productId    Int?     @map("product_id")
+  sellerId     Int      @map("seller_id")
+  title        String
+  sku          String
+  quantity     Int      @default(1)
+  unitPrice    Decimal  @default(0) @map("unit_price") @db.Decimal(12, 2)
+  gstRate      Decimal  @default(0) @map("gst_rate") @db.Decimal(5, 2)
+  lineSubtotal Decimal  @default(0) @map("line_subtotal") @db.Decimal(12, 2)
+  taxAmount    Decimal  @default(0) @map("tax_amount") @db.Decimal(12, 2)
+  platformFee  Decimal  @default(0) @map("platform_fee") @db.Decimal(12, 2)
+  sellerPayout Decimal  @default(0) @map("seller_payout") @db.Decimal(12, 2)
+  status       String   @default("pending")
+
+  order   Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product Product?  @relation(fields: [productId], references: [id], onDelete: SetNull)
+  seller  User      @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+  payout  Payout?
+
+  @@index([sellerId, orderId])
+  @@index([orderId])
+  @@map("order_items")
+}
+
+model OrderEvent {
+  id        Int      @id @default(autoincrement())
+  orderId   Int      @map("order_id")
+  status    String
+  note      String?
+  actor     String?
+  createdAt DateTime @default(now()) @map("created_at")
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId, createdAt(sort: Desc)])
+  @@map("order_events")
+}
+
+model Payout {
+  id          Int       @id @default(autoincrement())
+  sellerId    Int       @map("seller_id")
+  orderId     Int       @map("order_id")
+  orderItemId Int       @unique @map("order_item_id")
+  amount      Decimal   @default(0) @db.Decimal(12, 2)
+  status      String    @default("available")
+  reference   String?
+  paidAt      DateTime? @map("paid_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  seller    User      @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+  order     Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  orderItem OrderItem @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
+
+  @@index([sellerId, status])
+  @@map("payouts")
+}
