@@ -6,7 +6,7 @@ import { validators, str, requireFields } from '../lib/validate.js';
 import { parseShopifyCsv } from '../lib/csv.js';
 import { mapProduct, normalizeImages, slugify, productData, MAX_PRODUCT_IMAGES } from '../lib/products.js';
 import { saveUploadedImage } from '../lib/uploads.js';
-import { getConnection, pushProduct, logSync } from '../lib/shopify.js';
+import { getConnection, pushProduct, deleteProduct, logSync } from '../lib/shopify.js';
 
 const router = express.Router();
 router.use(requireAuth);
@@ -291,13 +291,40 @@ router.delete(
   '/:id',
   requireCompleteProfile,
   asyncHandler(async (req, res) => {
-    const existing = await prisma.product.findFirst({
+    const product = await prisma.product.findFirst({
       where: { id: Number(req.params.id), sellerId: req.user.id },
-      select: { id: true },
     });
-    if (!existing) throw new ApiError(404, 'Product not found.', 'NOT_FOUND');
-    await prisma.product.update({ where: { id: existing.id }, data: { status: 'archived' } });
-    res.json({ ok: true, archived_id: existing.id });
+    if (!product) throw new ApiError(404, 'Product not found.', 'NOT_FOUND');
+
+    // Delete the Shopify copy first: if that fails the marketplace row stays, so
+    // a listing can never linger in the store with nothing behind it here.
+    let shopify = null;
+    if (product.shopifyProductId) {
+      const connection = await getConnection();
+      if (connection) {
+        try {
+          const result = await deleteProduct(connection, product.shopifyProductId);
+          shopify = { ok: true, ...result };
+          await logSync('product_push', { updated: 1 }, `Deleted “${product.title}” from Shopify.`);
+        } catch (err) {
+          await logSync(
+            'product_push',
+            { errors: [{ message: err.message }] },
+            `Shopify delete failed for “${product.title}”: ${err.message}`,
+          );
+          throw new ApiError(
+            502,
+            `This product could not be removed from Shopify, so it was kept here: ${err.message}`,
+            'SHOPIFY_DELETE_FAILED',
+          );
+        }
+      } else {
+        shopify = { ok: false, skipped: 'shopify_not_configured' };
+      }
+    }
+
+    await prisma.product.delete({ where: { id: product.id } });
+    res.json({ ok: true, deleted_id: product.id, shopify });
   }),
 );
 

@@ -378,17 +378,25 @@ webhookRouter.post(
         };
 
         const result = await importOrder(connection, shopifyOrder);
-        await logSync(
-          'order_webhook',
-          result.skipped
-            ? { skipped: 1, errors: result.reason ? [{ message: result.reason }] : [] }
-            : { created: 1 },
-          result.skipped
-            ? `${topic}: order ${payload.name} was not imported${
-                result.reason ? ` (${result.reason})` : ''
-              }.`
-            : `${topic}: imported order ${payload.name}.`,
-        );
+        if (result.skipped) {
+          await logSync(
+            'order_webhook',
+            { skipped: 1, errors: result.reason ? [{ message: result.reason }] : [] },
+            `${topic}: order ${payload.name} was not imported${
+              result.reason ? ` (${result.reason})` : ''
+            }.`,
+          );
+        } else if (result.updated) {
+          await logSync(
+            'order_webhook',
+            { updated: 1 },
+            `${topic}: order ${payload.name} updated — ${result.changes.join(', ')}.`,
+          );
+        } else if (result.created) {
+          await logSync('order_webhook', { created: 1 }, `${topic}: imported order ${payload.name}.`);
+        } else {
+          await logSync('order_webhook', { skipped: 1 }, `${topic}: order ${payload.name} unchanged.`);
+        }
         if (result.unmatched?.length) {
           console.warn(`[shopify] order ${payload.name} unmatched SKUs:`, result.unmatched.join(', '));
         }
