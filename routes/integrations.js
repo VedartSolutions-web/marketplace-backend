@@ -1,7 +1,19 @@
 import express from 'express';
 import { prisma, num } from '../db.js';
 import { asyncHandler, ApiError } from '../lib/http.js';
+import crypto from 'node:crypto';
 import { createOrder } from '../lib/orders.js';
+import { mapShopifyFinancial } from '../lib/orderStatus.js';
+
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+function integrationKeyMatches(provided) {
+  const expected = process.env.INTEGRATION_API_KEY || (IS_PROD ? '' : 'dev-integration-key');
+  if (!expected || typeof provided !== 'string') return false;
+  const a = crypto.createHash('sha256').update(provided).digest();
+  const b = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(a, b);
+}
 
 const router = express.Router();
 
@@ -28,9 +40,7 @@ const router = express.Router();
 router.post(
   '/orders',
   asyncHandler(async (req, res) => {
-    const expected = process.env.INTEGRATION_API_KEY || 'dev-integration-key';
-    const provided = req.headers['x-api-key'];
-    if (!provided || provided !== expected) {
+    if (!integrationKeyMatches(req.headers['x-api-key'])) {
       throw new ApiError(401, 'Invalid integration API key.', 'BAD_API_KEY');
     }
 
@@ -39,7 +49,7 @@ router.post(
 
     if (externalId) {
       const existing = await prisma.order.findFirst({
-        where: { externalId },
+        where: { source: 'shopify', externalId },
         select: { id: true, orderNumber: true },
       });
       if (existing) {
@@ -72,12 +82,17 @@ router.post(
     const unmatched = [];
     for (const li of lineItems) {
       const sku = String(li.sku || '').trim().toLowerCase();
-      const product = products.find((p) => p.sku.toLowerCase() === sku);
-      if (!product) {
-        unmatched.push(li.sku || '(missing sku)');
+      // SKUs are only unique per seller. Refuse ambiguous SKUs rather than
+      // routing the sale (and the payout) to an arbitrary seller.
+      const candidates = products.filter((p) => p.sku.toLowerCase() === sku);
+      if (candidates.length !== 1) {
+        unmatched.push(
+          candidates.length > 1 ? `${li.sku} (ambiguous: sold by several sellers)` : li.sku || '(missing sku)',
+        );
         continue;
       }
-      const quantity = Math.max(1, Number(li.quantity) || 1);
+      const product = candidates[0];
+      const quantity = Math.min(1000, Math.max(1, Math.floor(Number(li.quantity)) || 1));
       lines.push({
         product_id: product.id,
         seller_id: product.sellerId,
@@ -122,7 +137,7 @@ router.post(
       source: 'shopify',
       externalId,
       status: 'pending',
-      paymentStatus: (body.financial_status || 'paid') === 'paid' ? 'paid' : 'pending',
+      paymentStatus: mapShopifyFinancial(body.financial_status || 'paid'),
       paymentMethod: body.gateway || 'prepaid',
       actor: 'integration:shopify',
     });

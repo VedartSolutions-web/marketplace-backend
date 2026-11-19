@@ -20,6 +20,7 @@ import {
   listWebhooks,
   recentLogs,
   verifyWebhookHmac,
+  shopifyOrderFromWebhook,
   logSync,
   SHOPIFY_API_VERSION,
 } from '../lib/shopify.js';
@@ -187,7 +188,7 @@ adminShopifyRouter.post(
   asyncHandler(async (req, res) => {
     const connection = await requireConnection();
     const ids = Array.isArray(req.body?.product_ids)
-      ? req.body.product_ids.map(Number).filter(Number.isInteger)
+      ? req.body.product_ids.map(Number).filter(Number.isInteger).slice(0, 50)
       : [];
     // `update_linked` re-pushes products that already exist on Shopify and have
     // changed here since their last push (title, price, status, new images).
@@ -335,75 +336,45 @@ webhookRouter.post(
       throw new ApiError(403, 'This webhook is for a different Shopify store.', 'WRONG_SHOP');
     }
 
-    // Acknowledge fast: Shopify expects a 2xx within 5 seconds and retries
-    // otherwise. Processing errors are written to the sync log instead.
-    res.status(200).json({ ok: true });
-    setImmediate(async () => {
-      try {
-        if (!connection.autoImportOrders) {
-          await logSync('order_webhook', { skipped: 1 }, 'Auto import is off; webhook ignored.');
-          return;
-        }
-        const shopifyOrder = {
-          id: payload.admin_graphql_api_id || `gid://shopify/Order/${payload.id}`,
-          name: payload.name,
-          email: payload.email,
-          displayFinancialStatus: String(payload.financial_status || '').toUpperCase(),
-          displayFulfillmentStatus: String(payload.fulfillment_status || '').toUpperCase(),
-          customer: {
-            displayName: [payload.customer?.first_name, payload.customer?.last_name]
-              .filter(Boolean)
-              .join(' '),
-            email: payload.customer?.email || payload.email,
-            phone: payload.customer?.phone || payload.shipping_address?.phone,
-          },
-          shippingAddress: {
-            name: payload.shipping_address?.name,
-            address1: payload.shipping_address?.address1,
-            address2: payload.shipping_address?.address2,
-            city: payload.shipping_address?.city,
-            province: payload.shipping_address?.province,
-            zip: payload.shipping_address?.zip,
-            country: payload.shipping_address?.country,
-            phone: payload.shipping_address?.phone,
-          },
-          lineItems: {
-            nodes: (payload.line_items || []).map((item) => ({
-              title: item.title,
-              sku: item.sku,
-              quantity: item.quantity,
-              originalUnitPriceSet: { shopMoney: { amount: item.price } },
-            })),
-          },
-        };
-
-        const result = await importOrder(connection, shopifyOrder);
-        if (result.skipped) {
-          await logSync(
-            'order_webhook',
-            { skipped: 1, errors: result.reason ? [{ message: result.reason }] : [] },
-            `${topic}: order ${payload.name} was not imported${
-              result.reason ? ` (${result.reason})` : ''
-            }.`,
-          );
-        } else if (result.updated) {
-          await logSync(
-            'order_webhook',
-            { updated: 1 },
-            `${topic}: order ${payload.name} updated — ${result.changes.join(', ')}.`,
-          );
-        } else if (result.created) {
-          await logSync('order_webhook', { created: 1 }, `${topic}: imported order ${payload.name}.`);
-        } else {
-          await logSync('order_webhook', { skipped: 1 }, `${topic}: order ${payload.name} unchanged.`);
-        }
-        if (result.unmatched?.length) {
-          console.warn(`[shopify] order ${payload.name} unmatched SKUs:`, result.unmatched.join(', '));
-        }
-      } catch (err) {
-        console.error('[shopify] webhook processing failed:', err.message);
-        await logSync('order_webhook', { errors: [{ message: err.message }] }, err.message);
+    // Process before answering: if anything fails we reply 5xx and Shopify
+    // retries the delivery (up to ~48h), so an order is never silently lost.
+    // The import is a handful of indexed queries and fits Shopify's 5s window.
+    try {
+      if (!connection.autoImportOrders) {
+        await logSync('order_webhook', { skipped: 1 }, 'Auto import is off; webhook ignored.');
+        return res.status(200).json({ ok: true, ignored: 'auto_import_off' });
       }
-    });
+      const shopifyOrder = shopifyOrderFromWebhook(payload);
+
+      const result = await importOrder(connection, shopifyOrder);
+      if (result.skipped) {
+        await logSync(
+          'order_webhook',
+          { skipped: 1, errors: result.reason ? [{ message: result.reason }] : [] },
+          `${topic}: order ${payload.name} was not imported${
+            result.reason ? ` (${result.reason})` : ''
+          }.`,
+        );
+      } else if (result.updated) {
+        await logSync(
+          'order_webhook',
+          { updated: 1 },
+          `${topic}: order ${payload.name} updated — ${result.changes.join(', ')}.`,
+        );
+      } else if (result.created) {
+        await logSync('order_webhook', { created: 1 }, `${topic}: imported order ${payload.name}.`);
+      } else {
+        await logSync('order_webhook', { skipped: 1 }, `${topic}: order ${payload.name} unchanged.`);
+      }
+      if (result.unmatched?.length) {
+        console.warn(`[shopify] order ${payload.name} unmatched SKUs:`, result.unmatched.join(', '));
+      }
+      return res.status(200).json({ ok: true });
+    } catch (err) {
+      console.error('[shopify] webhook processing failed:', err.message);
+      await logSync('order_webhook', { errors: [{ message: err.message }] }, err.message).catch(() => {});
+      // Non-2xx makes Shopify retry the delivery.
+      return res.status(500).json({ ok: false, error: 'Processing failed, please retry.' });
+    }
   }),
 );

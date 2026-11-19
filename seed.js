@@ -18,6 +18,11 @@ const CATEGORIES = [
 ];
 
 export async function seedDatabase() {
+  // This script TRUNCATES every table and creates accounts with known
+  // passwords. It must never run against a production database by accident.
+  if (process.env.NODE_ENV === 'production' && process.env.ALLOW_PRODUCTION_SEED !== 'yes') {
+    throw new Error('Refusing to seed: NODE_ENV=production. Set ALLOW_PRODUCTION_SEED=yes only if you are sure.');
+  }
   console.log('[seed] resetting marketplace tables…');
   await prisma.$executeRawUnsafe(`
     TRUNCATE TABLE payouts, order_events, order_items, orders, products,
@@ -56,7 +61,7 @@ export async function seedDatabase() {
       data: {
         name,
         email,
-        passwordHash: hashPassword(password),
+        passwordHash: await hashPassword(password),
         role,
         emailVerifiedAt: verified ? new Date() : null,
       },
@@ -460,7 +465,7 @@ export async function seedDatabase() {
         pin: '600017',
       },
       fulfillmentBy: 'mechitrakar',
-      status: 'confirmed',
+      status: 'processing',
       lines: [line('MT-GLOVE-02', 1)],
     },
   ];

@@ -2,10 +2,18 @@ import express from 'express';
 import { prisma, num } from '../db.js';
 import { asyncHandler, ApiError } from '../lib/http.js';
 import { requireAuth, requireAdmin } from '../lib/auth.js';
-import { ORDER_STATUSES, updateOrderStatus, createOrder } from '../lib/orders.js';
-import { fetchOrders, attachEvents } from '../lib/orderQueries.js';
+import {
+  ORDER_STATUSES,
+  PAYMENT_STATUSES,
+  updateOrderStatus,
+  updatePaymentStatus,
+  parseTracking,
+  saveTracking,
+} from '../lib/orders.js';
+import { fetchOrders, fetchOrderById, attachEvents } from '../lib/orderQueries.js';
 import { adminDashboard } from '../lib/dashboard.js';
 import { mapProduct } from '../lib/products.js';
+import { pushOrderStatusToShopify } from '../lib/shopifyFulfillment.js';
 import { sendPayoutEmail, sendInBackground } from '../lib/mailer.js';
 
 const router = express.Router();
@@ -35,79 +43,41 @@ router.patch(
     if (!ORDER_STATUSES.includes(status)) {
       throw new ApiError(400, 'Choose a valid order status.', 'INVALID_STATUS');
     }
+    const tracking = status === 'shipped' ? parseTracking(req.body) : null;
+    const orderId = Number(req.params.id);
+    if (!Number.isInteger(orderId)) throw new ApiError(404, 'Order not found.', 'NOT_FOUND');
     await updateOrderStatus({
-      orderId: Number(req.params.id),
+      orderId,
       status,
-      note,
+      note: tracking
+        ? `Shipped via ${tracking.carrier}, tracking ${tracking.number}.`
+        : typeof note === 'string' ? note.slice(0, 300) : undefined,
       actor: `admin:${req.user.id}`,
+      // Admin only runs Mechitrakar-fulfilled orders; sellers manage their own.
       allowedFulfillment: 'mechitrakar',
     });
-    const orders = await fetchOrders({});
-    const order = orders.find((o) => o.id === Number(req.params.id));
-    res.json({ ok: true, status, order });
+    await saveTracking({ orderId, tracking });
+    const shopify = await pushOrderStatusToShopify({
+      orderId,
+      status,
+      actor: `admin:${req.user.id}`,
+    });
+    res.json({ ok: true, status, order: await fetchOrderById(orderId), shopify_sync: shopify });
   }),
 );
 
-/**
- * Demo helper: generates a customer order from live products so the
- * seller and admin order tabs can be exercised without a checkout.
- */
-router.post(
-  '/orders/test-order',
+/** Admin marks payment state (e.g. a COD order once cash is collected). */
+router.patch(
+  '/orders/:id/payment',
   asyncHandler(async (req, res) => {
-    const sellerId = req.body?.seller_id ? Number(req.body.seller_id) : null;
-    const pool = await prisma.product.findMany({
-      where: {
-        status: 'active',
-        seller: { role: 'seller' },
-        ...(sellerId ? { sellerId } : {}),
-      },
-      include: { seller: { select: { profile: { select: { shippingMode: true } } } } },
-      take: 40,
-    });
-    if (!pool.length) {
-      throw new ApiError(400, 'No active products yet. Add a product first.', 'NO_PRODUCTS');
+    const { payment_status: paymentStatus } = req.body || {};
+    if (!PAYMENT_STATUSES.includes(paymentStatus)) {
+      throw new ApiError(400, 'Choose a valid payment status.', 'INVALID_PAYMENT_STATUS');
     }
-
-    const products = [...pool].sort(() => Math.random() - 0.5).slice(0, 2);
-    const customers = [
-      { name: 'Rohit Mehra', email: 'rohit.mehra@example.com', phone: '9812345670', city: 'Pune', state: 'Maharashtra', pin: '411045' },
-      { name: 'Priya Nair', email: 'priya.nair@example.com', phone: '9823456781', city: 'Kochi', state: 'Kerala', pin: '682024' },
-      { name: 'Arjun Desai', email: 'arjun.desai@example.com', phone: '9834567892', city: 'Ahmedabad', state: 'Gujarat', pin: '380015' },
-    ];
-    const customer = customers[Math.floor(Math.random() * customers.length)];
-    const fulfillmentBy =
-      req.body?.fulfillment_by ||
-      (products[0].seller?.profile?.shippingMode === 'mechitrakar' ? 'mechitrakar' : 'seller');
-
-    const order = await createOrder({
-      customer,
-      address: {
-        name: customer.name,
-        line1: 'B-402, Sunrise Residency',
-        line2: 'Near Metro Mall',
-        city: customer.city,
-        state: customer.state,
-        pincode: customer.pin,
-        country: 'India',
-        phone: customer.phone,
-      },
-      lines: products.map((product) => ({
-        product_id: product.id,
-        seller_id: product.sellerId,
-        title: product.title,
-        sku: product.sku,
-        quantity: 1 + Math.floor(Math.random() * 2),
-        unit_price: num(product.price),
-        gst_rate: num(product.gstRate),
-      })),
-      fulfillmentBy,
-      source: 'website',
-      status: 'pending',
-      actor: 'admin:test-order',
-    });
-
-    res.status(201).json({ ok: true, order });
+    const orderId = Number(req.params.id);
+    if (!Number.isInteger(orderId)) throw new ApiError(404, 'Order not found.', 'NOT_FOUND');
+    await updatePaymentStatus({ orderId, paymentStatus, actor: `admin:${req.user.id}` });
+    res.json({ ok: true, order: await fetchOrderById(orderId) });
   }),
 );
 
@@ -126,7 +96,7 @@ router.get(
           prisma.product.count({ where: { sellerId: user.id, status: { not: 'archived' } } }),
           prisma.order.count({ where: { items: { some: { sellerId: user.id } } } }),
           prisma.orderItem.aggregate({
-            where: { sellerId: user.id, order: { status: { not: 'cancelled' } } },
+            where: { sellerId: user.id, order: { status: { notIn: ['cancelled', 'returned'] } } },
             _sum: { sellerPayout: true },
           }),
         ]);
@@ -265,22 +235,49 @@ router.get(
   }),
 );
 
+const PAYOUT_HOLD_DAYS = Math.max(0, Number(process.env.PAYOUT_HOLD_DAYS ?? 7) || 0);
+
 router.patch(
   '/payouts/:id/pay',
   asyncHandler(async (req, res) => {
-    const { reference } = req.body || {};
-    const existing = await prisma.payout.findFirst({
-      where: { id: Number(req.params.id), status: { not: 'paid' } },
-    });
-    if (!existing) throw new ApiError(404, 'Payout not found or already paid.', 'NOT_FOUND');
-    const payout = await prisma.payout.update({
-      where: { id: existing.id },
+    const { reference, override_hold: overrideHold } = req.body || {};
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) throw new ApiError(404, 'Payout not found.', 'NOT_FOUND');
+
+    const existing = await prisma.payout.findUnique({ where: { id } });
+    if (!existing) throw new ApiError(404, 'Payout not found.', 'NOT_FOUND');
+    if (existing.status !== 'available' && existing.status !== 'processing') {
+      throw new ApiError(
+        409,
+        existing.status === 'paid' ? 'This payout is already paid.' : `A ${existing.status} payout cannot be paid.`,
+        'PAYOUT_NOT_PAYABLE',
+      );
+    }
+    // Hold period after delivery covers returns and disputes.
+    const releaseAt = new Date(existing.createdAt.getTime() + PAYOUT_HOLD_DAYS * 86400000);
+    if (releaseAt > new Date() && overrideHold !== true) {
+      throw new ApiError(
+        409,
+        `This payout is on a ${PAYOUT_HOLD_DAYS}-day hold until ${releaseAt.toLocaleDateString('en-IN')}.`,
+        'PAYOUT_ON_HOLD',
+        { release_at: releaseAt },
+      );
+    }
+
+    // Atomic: only one request can flip an unpaid payout to paid.
+    const claimed = await prisma.payout.updateMany({
+      where: { id, status: { in: ['available', 'processing'] } },
       data: {
         status: 'paid',
         paidAt: new Date(),
         reference: reference ? String(reference).slice(0, 120) : null,
       },
     });
+    if (claimed.count === 0) {
+      throw new ApiError(409, 'This payout was just updated by someone else.', 'PAYOUT_CONFLICT');
+    }
+    console.log(`[payout] #${id} marked paid by admin:${req.user.id}${overrideHold ? ' (hold overridden)' : ''}`);
+    const payout = await prisma.payout.findUnique({ where: { id } });
     // Tell the seller the money is on its way.
     const [seller, order] = await Promise.all([
       prisma.user.findUnique({

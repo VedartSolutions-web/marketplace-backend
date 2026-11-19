@@ -4,6 +4,7 @@ import { asyncHandler, ApiError } from '../lib/http.js';
 import { requireAuth } from '../lib/auth.js';
 import { validators, str } from '../lib/validate.js';
 import { loadSettings } from '../lib/orders.js';
+import { OPEN_STATUSES } from '../lib/orderStatus.js';
 import { mapProfile, PROFILE_FIELD_MAP, PROFILE_REVERSE_MAP } from '../lib/profile.js';
 import { fetchOrders } from '../lib/orderQueries.js';
 import { adminDashboard } from '../lib/dashboard.js';
@@ -214,13 +215,13 @@ router.get(
 
     const [sales, pendingOrders, productStats, payoutGroups, recentRaw] = await Promise.all([
       prisma.orderItem.aggregate({
-        where: { sellerId, order: { status: { not: 'cancelled' } } },
+        where: { sellerId, order: { status: { notIn: ['cancelled', 'returned'] } } },
         _sum: { lineSubtotal: true, taxAmount: true, platformFee: true, sellerPayout: true },
       }),
       prisma.order.count({
         where: {
           ...liveOrder,
-          status: { in: ['pending', 'confirmed', 'processing', 'packed', 'shipped'] },
+          status: { in: OPEN_STATUSES },
         },
       }),
       prisma.product.groupBy({
@@ -237,7 +238,7 @@ router.get(
     ]);
 
     const ordersCount = await prisma.order.count({
-      where: { ...liveOrder, status: { not: 'cancelled' } },
+      where: { ...liveOrder, status: { notIn: ['cancelled', 'returned'] } },
     });
     const recent = recentRaw.length
       ? await fetchOrders({ sellerId, limit: 5 })
@@ -281,12 +282,12 @@ router.get(
       prisma.orderItem.aggregate({
         where: {
           sellerId,
-          order: { status: { notIn: ['delivered', 'cancelled', 'returned'] } },
+          order: { status: { in: OPEN_STATUSES } },
         },
         _sum: { sellerPayout: true, platformFee: true },
       }),
       prisma.orderItem.aggregate({
-        where: { sellerId, order: { status: { not: 'cancelled' } } },
+        where: { sellerId, order: { status: { notIn: ['cancelled', 'returned'] } } },
         _sum: { platformFee: true },
       }),
       prisma.payout.findMany({

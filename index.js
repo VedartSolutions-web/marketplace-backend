@@ -1,5 +1,8 @@
+import 'dotenv/config'; // must stay first: later modules read process.env while loading
 import express from 'express';
 import cors from 'cors';
+import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
 import dotenv from 'dotenv';
 import path from 'node:path';
 
@@ -14,6 +17,7 @@ import { errorHandler, notFoundHandler } from './lib/http.js';
 import { normaliseShopDomain } from './lib/shopify.js';
 import { prisma, disconnect } from './db.js';
 import { uploadDir } from './lib/uploads.js';
+import { startShopifyPoller, stopShopifyPoller } from './lib/shopifyPoller.js';
 
 dotenv.config();
 
@@ -49,15 +53,60 @@ const corsOptions = {
   },
 };
 
-app.set('trust proxy', true);
-app.use(cors(corsOptions));
-// Keep the raw body: Shopify webhook HMAC signatures are computed over it.
+// Number of reverse proxies in front of the API (nginx, a load balancer, ...).
+// `true` would trust any client-supplied X-Forwarded-For and defeat rate
+// limiting, so it is a hop count. Use 0 when the API is exposed directly.
+const trustProxy = process.env.TRUST_PROXY !== undefined
+  ? Number(process.env.TRUST_PROXY)
+  : process.env.NODE_ENV === 'production' ? 1 : 0;
+app.set('trust proxy', Number.isFinite(trustProxy) ? trustProxy : 0);
+
 app.use(
-  express.json({
-    limit: '3mb',
-    verify: (req, _res, buf) => {
-      req.rawBody = buf;
-    },
+  helmet({
+    // Product images are loaded cross-origin by the storefront and Shopify.
+    crossOriginResourcePolicy: { policy: 'cross-origin' },
+  }),
+);
+app.use(cors(corsOptions));
+
+// Keep the raw body: Shopify webhook HMAC signatures are computed over it.
+const keepRawBody = (req, _res, buf) => {
+  req.rawBody = buf;
+};
+// Only routes that really need big bodies get big limits; everything else is
+// capped small so unauthenticated endpoints can't be used to burn memory.
+const bigJson = express.json({ limit: '2.5mb', verify: keepRawBody });
+app.use('/api/seller/products/image', bigJson);
+app.use('/api/seller/products/bulk', bigJson);
+app.use('/api/shopify/webhooks', bigJson);
+app.use(express.json({ limit: '200kb', verify: keepRawBody }));
+
+// --- Rate limiting -----------------------------------------------------------
+const limiter = (windowMs, limit, message) =>
+  rateLimit({
+    windowMs,
+    limit,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: message, code: 'RATE_LIMITED' },
+  });
+
+// Login, registration and the email-code endpoints are the brute-force targets.
+app.use(
+  '/api/auth',
+  limiter(15 * 60 * 1000, 30, 'Too many attempts. Please wait a few minutes and try again.'),
+);
+// General safety net. Shopify webhooks and the integration key are exempt: they
+// authenticate themselves and legitimately arrive in bursts.
+app.use(
+  '/api',
+  rateLimit({
+    windowMs: 60 * 1000,
+    limit: 600,
+    standardHeaders: true,
+    legacyHeaders: false,
+    skip: (req) => req.path.startsWith('/shopify/webhooks') || req.path.startsWith('/integrations'),
+    message: { error: 'Too many requests. Slow down a little.', code: 'RATE_LIMITED' },
   }),
 );
 
@@ -99,12 +148,26 @@ app.use('/api', notFoundHandler);
 
 app.use(errorHandler);
 
+if (process.env.NODE_ENV === 'production') {
+  const missing = ['JWT_SECRET', 'DATABASE_URL', 'CORS_ORIGIN', 'PUBLIC_API_URL'].filter(
+    (key) => !String(process.env[key] || '').trim(),
+  );
+  if (missing.length) {
+    throw new Error(`Missing required environment variables for production: ${missing.join(', ')}`);
+  }
+  if (!String(process.env.INTEGRATION_API_KEY || '').trim()) {
+    console.warn('[api] INTEGRATION_API_KEY is not set: /api/integrations/orders will reject every request.');
+  }
+}
+
 const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`[api] Mechitrakar marketplace API listening on http://0.0.0.0:${PORT}`);
+  startShopifyPoller();
 });
 
 function shutdown(signal) {
   console.log(`[api] ${signal} received, shutting down`);
+  stopShopifyPoller();
   server.close(() => {
     disconnect().finally(() => process.exit(0));
   });

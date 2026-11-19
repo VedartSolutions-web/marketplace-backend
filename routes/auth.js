@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import express from 'express';
 import { prisma, withTransaction } from '../db.js';
 import { asyncHandler, ApiError } from '../lib/http.js';
@@ -14,6 +15,10 @@ import { sendOtpEmail, isMailConfigured, sendWelcomeEmail, sendInBackground } fr
 import { mapProfile } from '../lib/profile.js';
 
 const router = express.Router();
+const IS_PROD = process.env.NODE_ENV === 'production';
+// A hash to verify against when the account doesn't exist, so login takes the
+// same time either way and can't be used to discover registered emails.
+const DUMMY_HASH = `scrypt$${'0'.repeat(32)}$${'0'.repeat(128)}`;
 const OTP_TTL_MINUTES = 10;
 const MAX_VERIFY_ATTEMPTS = 5;
 const RESEND_COOLDOWN_SECONDS = 30;
@@ -74,6 +79,7 @@ router.post(
       throw new ApiError(400, 'Passwords do not match.', 'PASSWORD_MISMATCH');
     }
 
+    const passwordHash = await hashPassword(password);
     const existing = await prisma.user.findUnique({ where: { email: cleanEmail } });
     if (existing?.emailVerifiedAt) {
       throw new ApiError(409, 'An account with this email already exists. Please sign in.', 'EMAIL_TAKEN');
@@ -85,7 +91,7 @@ router.post(
         // Unverified signup: let them correct details and resend the code.
         user = await tx.user.update({
           where: { id: user.id },
-          data: { name: cleanName, passwordHash: hashPassword(password) },
+          data: { name: cleanName, passwordHash },
         });
         await tx.sellerProfile.upsert({
           where: { userId: user.id },
@@ -97,7 +103,7 @@ router.post(
           data: {
             name: cleanName,
             email: cleanEmail,
-            passwordHash: hashPassword(password),
+            passwordHash,
             profile: { create: {} },
           },
         });
@@ -122,8 +128,12 @@ router.post(
       emailSent: delivered,
       message: delivered
         ? `We emailed a 6 digit verification code to ${result.user.email}.`
-        : 'Verification code generated. SMTP is not configured, so the code is shown here for development.',
-      ...(delivered ? {} : { devCode: result.code, mailConfigured: isMailConfigured() }),
+        : IS_PROD
+          ? 'We could not send the verification email right now. Please use "Resend code" in a minute.'
+          : 'Verification code generated. SMTP is not configured, so the code is shown here for development.',
+      // Never return the code in production: it would let anyone verify an
+      // email address they don't own.
+      ...(delivered || IS_PROD ? {} : { devCode: result.code, mailConfigured: isMailConfigured() }),
     });
   }),
 );
@@ -134,9 +144,9 @@ router.post(
   asyncHandler(async (req, res) => {
     const email = validators.email(req.body?.email);
     const user = await prisma.user.findUnique({ where: { email } });
-    if (!user) throw new ApiError(404, 'No account found for this email.', 'NOT_FOUND');
-    if (user.emailVerifiedAt) {
-      throw new ApiError(400, 'This email is already verified. Please sign in.', 'ALREADY_VERIFIED');
+    // Same answer whether or not the account exists or is already verified.
+    if (!user || user.emailVerifiedAt) {
+      return res.json({ ok: true, emailSent: true, message: 'If this email needs verification, a new code is on its way.' });
     }
 
     const recent = await prisma.emailOtp.findFirst({
@@ -158,8 +168,12 @@ router.post(
     res.json({
       ok: true,
       emailSent: delivered,
-      message: delivered ? 'A new code is on its way.' : 'New code generated (development mode).',
-      ...(delivered ? {} : { devCode: code }),
+      message: delivered
+        ? 'A new code is on its way.'
+        : IS_PROD
+          ? 'We could not send the email right now. Please try again shortly.'
+          : 'New code generated (development mode).',
+      ...(delivered || IS_PROD ? {} : { devCode: code }),
     });
   }),
 );
@@ -172,7 +186,7 @@ router.post(
     const code = validators.otp(req.body?.code);
 
     const user = await prisma.user.findUnique({ where: { email } });
-    if (!user) throw new ApiError(404, 'No account found for this email.', 'NOT_FOUND');
+    if (!user) throw new ApiError(400, 'That code is incorrect or has expired.', 'INVALID_OTP');
     if (user.emailVerifiedAt) return res.json({ ok: true, alreadyVerified: true });
 
     const record = await prisma.emailOtp.findFirst({
@@ -182,22 +196,30 @@ router.post(
     if (!record) {
       throw new ApiError(400, 'No verification code found. Please request a new one.', 'NO_OTP');
     }
-    if (record.attempts >= MAX_VERIFY_ATTEMPTS) {
-      throw new ApiError(429, 'Too many incorrect attempts. Request a new code.', 'TOO_MANY_ATTEMPTS');
-    }
     if (new Date(record.expiresAt).getTime() < Date.now()) {
       throw new ApiError(400, 'This code has expired. Please request a new one.', 'OTP_EXPIRED');
     }
-    if (record.codeHash !== hashOtp(code)) {
-      await prisma.emailOtp.update({
-        where: { id: record.id },
-        data: { attempts: { increment: 1 } },
-      });
+    // Claim one attempt atomically BEFORE comparing. Counting after the check
+    // lets parallel requests all see "0 attempts" and brute-force the code.
+    const claimed = await prisma.emailOtp.updateMany({
+      where: { id: record.id, consumedAt: null, attempts: { lt: MAX_VERIFY_ATTEMPTS } },
+      data: { attempts: { increment: 1 } },
+    });
+    if (claimed.count === 0) {
+      throw new ApiError(429, 'Too many incorrect attempts. Request a new code.', 'TOO_MANY_ATTEMPTS');
+    }
+    const given = Buffer.from(hashOtp(code));
+    const stored = Buffer.from(record.codeHash);
+    if (given.length !== stored.length || !crypto.timingSafeEqual(given, stored)) {
       throw new ApiError(400, 'That code is incorrect. Please check and try again.', 'INVALID_OTP');
     }
 
     await withTransaction(async (tx) => {
-      await tx.emailOtp.update({ where: { id: record.id }, data: { consumedAt: new Date() } });
+      const used = await tx.emailOtp.updateMany({
+        where: { id: record.id, consumedAt: null },
+        data: { consumedAt: new Date() },
+      });
+      if (used.count === 0) throw new ApiError(400, 'This code was already used.', 'OTP_USED');
       await tx.user.update({
         where: { id: user.id },
         data: { emailVerifiedAt: new Date() },
@@ -225,7 +247,8 @@ router.post(
     const password = String(req.body?.password ?? '');
 
     const user = await prisma.user.findUnique({ where: { email } });
-    if (!user || !verifyPassword(password, user.passwordHash)) {
+    const passwordOk = await verifyPassword(password, user?.passwordHash || DUMMY_HASH);
+    if (!user || !passwordOk) {
       throw new ApiError(401, 'Incorrect email or password.', 'BAD_CREDENTIALS');
     }
     if (!user.emailVerifiedAt) {

@@ -153,6 +153,8 @@ model Product {
   orderItems OrderItem[]
 
   @@unique([sellerId, sku])
+  @@index([sku])
+  @@index([shopifyVariantId])
   @@index([sellerId, createdAt(sort: Desc)])
   @@map("products")
 }
@@ -231,6 +233,9 @@ model Order {
   events  OrderEvent[]
   payouts Payout[]
 
+  // One marketplace order per external (Shopify) order: makes retried and
+  // concurrent webhooks idempotent. Rows with a NULL externalId are unaffected.
+  @@unique([source, externalId])
   @@index([placedAt(sort: Desc)])
   @@index([status])
   @@index([source])
@@ -252,6 +257,9 @@ model OrderItem {
   platformFee  Decimal  @default(0) @map("platform_fee") @db.Decimal(12, 2)
   sellerPayout Decimal  @default(0) @map("seller_payout") @db.Decimal(12, 2)
   status       String   @default("pending")
+  // Shipment details the seller enters when marking the lines as shipped.
+  trackingNumber  String? @map("tracking_number")
+  trackingCarrier String? @map("tracking_carrier")
 
   order   Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
   product Product?  @relation(fields: [productId], references: [id], onDelete: SetNull)
@@ -260,6 +268,7 @@ model OrderItem {
 
   @@index([sellerId, orderId])
   @@index([orderId])
+  @@index([productId])
   @@map("order_items")
 }
 
