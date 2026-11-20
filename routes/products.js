@@ -4,9 +4,26 @@ import { asyncHandler, ApiError } from '../lib/http.js';
 import { requireAuth, requireCompleteProfile } from '../lib/auth.js';
 import { validators, str, requireFields } from '../lib/validate.js';
 import { parseShopifyCsv } from '../lib/csv.js';
-import { mapProduct, normalizeImages, slugify, productData, MAX_PRODUCT_IMAGES } from '../lib/products.js';
+import {
+  mapProduct,
+  normalizeImages,
+  slugify,
+  productData,
+  MAX_PRODUCT_IMAGES,
+  MAX_VARIANTS,
+  normalizeOptionNames,
+  normalizeOptionValues,
+  normalizeMetafields,
+} from '../lib/products.js';
 import { saveUploadedImage } from '../lib/uploads.js';
-import { getConnection, pushProduct, deleteProduct, logSync } from '../lib/shopify.js';
+import {
+  getConnection,
+  pushProduct,
+  deleteProduct,
+  deleteVariants,
+  fetchMetafieldDefinitions,
+  logSync,
+} from '../lib/shopify.js';
 
 const router = express.Router();
 router.use(requireAuth);
@@ -48,6 +65,42 @@ router.post(
   }),
 );
 
+// Metafield definitions that already exist in Shopify, so sellers can pick a
+// real namespace/key instead of guessing. Cached briefly; ?refresh=1 reloads.
+let definitionCache = { at: 0, definitions: [] };
+router.get(
+  '/metafield-definitions',
+  asyncHandler(async (req, res) => {
+    const connection = await getConnection();
+    if (!connection) return res.json({ configured: false, definitions: [] });
+    const fresh = Date.now() - definitionCache.at < 5 * 60 * 1000;
+    if (!fresh || req.query.refresh) {
+      try {
+        definitionCache = { at: Date.now(), definitions: await fetchMetafieldDefinitions(connection) };
+      } catch (err) {
+        if (!definitionCache.definitions.length) {
+          return res.json({ configured: true, definitions: [], error: `Could not load Shopify metafields: ${err.message}` });
+        }
+      }
+    }
+    // Product-reference fields (related / complementary products) pick from the
+    // seller's own products that already exist in Shopify.
+    const own = await prisma.product.findMany({
+      where: { sellerId: req.user.id, shopifyProductId: { not: null } },
+      select: { shopifyProductId: true, title: true },
+      orderBy: { title: 'asc' },
+    });
+    const seen = new Set();
+    const productOptions = [];
+    for (const p of own) {
+      if (seen.has(p.shopifyProductId)) continue;
+      seen.add(p.shopifyProductId);
+      productOptions.push({ value: p.shopifyProductId, label: p.title });
+    }
+    res.json({ configured: true, definitions: definitionCache.definitions, productOptions });
+  }),
+);
+
 router.get(
   '/:id',
   requireCompleteProfile,
@@ -57,7 +110,17 @@ router.get(
       include: { category: { select: { name: true } } },
     });
     if (!product) throw new ApiError(404, 'Product not found.', 'NOT_FOUND');
-    res.json({ product: mapProduct(product) });
+    // Variant products: return every row of the group so the form can edit them together.
+    let variants = [];
+    if (product.optionNames?.length) {
+      const rows = await prisma.product.findMany({
+        where: { sellerId: req.user.id, handle: product.handle, optionNames: { isEmpty: false } },
+        orderBy: { id: 'asc' },
+        include: { category: { select: { name: true } } },
+      });
+      variants = rows.map(mapProduct);
+    }
+    res.json({ product: mapProduct(product), variants });
   }),
 );
 
@@ -118,11 +181,167 @@ async function resolveCategoryAndTax(body, sellerId) {
   return { category, gstRate: rate };
 }
 
+
+/**
+ * Variant payload from the form:
+ *   option_names: ["Size","Color"]
+ *   variants: [{ id?, option_values: ["S","Blue"], sku, price, compare_at_price, stock, weight_grams }]
+ */
+function resolveVariants(body) {
+  const names = normalizeOptionNames(body.option_names);
+  const list = Array.isArray(body.variants) ? body.variants : [];
+  if (!list.length) throw new ApiError(400, 'Add at least one variant.', 'INVALID_VARIANTS');
+  if (list.length > MAX_VARIANTS) {
+    throw new ApiError(400, `A product can have at most ${MAX_VARIANTS} variants.`, 'INVALID_VARIANTS');
+  }
+  const seenSku = new Set();
+  const seenCombo = new Set();
+  return {
+    names,
+    variants: list.map((raw, index) => {
+      const label = `Variant ${index + 1}`;
+      const values = normalizeOptionValues(raw.option_values, names);
+      const combo = values.map((v) => v.toLowerCase()).join('\u0001');
+      if (seenCombo.has(combo)) {
+        throw new ApiError(400, `${values.join(' / ')} is listed twice.`, 'INVALID_VARIANTS');
+      }
+      seenCombo.add(combo);
+      const sku = str(raw.sku, 80);
+      if (!sku) throw new ApiError(400, `${label} (${values.join(' / ')}) needs a SKU.`, 'INVALID_VARIANTS');
+      if (seenSku.has(sku.toLowerCase())) {
+        throw new ApiError(400, `SKU ${sku} is used by more than one variant.`, 'INVALID_VARIANTS');
+      }
+      seenSku.add(sku.toLowerCase());
+      const price = validators.money(raw.price, `Price for ${values.join(' / ')}`);
+      const compareAt =
+        raw.compare_at_price === '' || raw.compare_at_price === null || raw.compare_at_price === undefined
+          ? null
+          : validators.money(raw.compare_at_price, `Compare at price for ${values.join(' / ')}`);
+      return {
+        id: raw.id ? Number(raw.id) : null,
+        values,
+        sku,
+        price,
+        compareAt,
+        stock: validators.int(raw.stock ?? 0, `Stock for ${values.join(' / ')}`, { min: 0, max: 1000000 }),
+        weight:
+          raw.weight_grams === '' || raw.weight_grams === null || raw.weight_grams === undefined
+            ? null
+            : validators.int(raw.weight_grams, `Weight for ${values.join(' / ')}`, { min: 1, max: 100000 }),
+      };
+    }),
+  };
+}
+
+/** A handle no other product of this seller uses, so variant groups never merge by accident. */
+async function uniqueHandle(sellerId, wanted) {
+  const base = slugify(wanted) || 'product';
+  let handle = base;
+  for (let n = 2; n < 50; n += 1) {
+    const taken = await prisma.product.findFirst({ where: { sellerId, handle }, select: { id: true } });
+    if (!taken) return handle;
+    handle = `${base}-${n}`;
+  }
+  return `${base}-${Date.now()}`;
+}
+
+async function skuTaken(sellerId, skus, ignoreIds = []) {
+  const clash = await prisma.product.findFirst({
+    where: {
+      sellerId,
+      id: { notIn: ignoreIds },
+      OR: skus.map((sku) => ({ sku: { equals: sku, mode: 'insensitive' } })),
+    },
+    select: { sku: true },
+  });
+  if (clash) throw new ApiError(409, `SKU ${clash.sku} is already used by another product.`, 'DUPLICATE_SKU');
+}
+
+const shared = (body, category, gstRate, images, metafields) => ({
+  sellerId: undefined,
+  categoryId: category.id,
+  title: str(body.title, 200),
+  description: str(body.description, 5000),
+  vendor: str(body.vendor, 120),
+  productType: str(body.product_type, 120),
+  tags: str(body.tags, 500),
+  gstRate,
+  images,
+  metafields,
+});
+
+async function pushGroupSafely(product, label) {
+  try {
+    const connection = await getConnection();
+    if (!connection) return null;
+    const result = await pushProduct(product, connection, { publish: false });
+    await logSync('product_push', { updated: 1 }, `${label} “${product.title}” on Shopify (publication unchanged).`);
+    return { ok: true, ...result };
+  } catch (err) {
+    await logSync(
+      'product_push',
+      { errors: [{ message: err.message }] },
+      `Shopify ${label.toLowerCase()} failed for “${product.title}”: ${err.message}`,
+    );
+    return { ok: false, error: err.message };
+  }
+}
+
 router.post(
   '/',
   requireCompleteProfile,
   asyncHandler(async (req, res) => {
     const body = req.body || {};
+
+    // ---- Product with options (Size / Color …): one row per variant ----
+    if (Array.isArray(body.option_names) && body.option_names.length) {
+      requireFields(body, ['title', 'category_id']);
+      const { category, gstRate } = await resolveCategoryAndTax(body, req.user.id);
+      const { names, variants } = resolveVariants(body);
+      const images = resolveImages(body);
+      const metafields = normalizeMetafields(body.metafields);
+      const status = body.status
+        ? validators.oneOf(body.status, ['active', 'draft', 'archived'], 'Status')
+        : 'active';
+      await skuTaken(req.user.id, variants.map((v) => v.sku));
+      const handle = await uniqueHandle(req.user.id, str(body.handle, 200) || body.title);
+      const base = shared(body, category, gstRate, images, metafields);
+
+      const created = [];
+      for (const v of variants) {
+        created.push(
+          await prisma.product.create({
+            data: productData({
+              ...base,
+              sellerId: req.user.id,
+              handle,
+              sku: v.sku,
+              price: v.price,
+              compareAtPrice: v.compareAt,
+              stock: v.stock,
+              weightGrams: v.weight,
+              optionNames: names,
+              optionValues: v.values,
+              status,
+            }),
+          }),
+        );
+      }
+
+      // One Shopify product with all variants (unpublished — admin publishes).
+      const shopify = await pushGroupSafely(created[0], 'Created');
+      const rows = await prisma.product.findMany({
+        where: { id: { in: created.map((p) => p.id) } },
+        orderBy: { id: 'asc' },
+        include: { category: { select: { name: true } } },
+      });
+      return res.status(201).json({
+        product: mapProduct(rows[0]),
+        variants: rows.map(mapProduct),
+        shopify: shopify ? { ...shopify, published: false } : null,
+      });
+    }
+
     requireFields(body, ['title', 'sku', 'price', 'category_id']);
     const { category, gstRate } = await resolveCategoryAndTax(body, req.user.id);
 
@@ -149,7 +368,8 @@ router.post(
         categoryId: category.id,
         title,
         description: str(body.description, 5000),
-        handle: str(body.handle, 200) || slugify(title),
+        handle: await uniqueHandle(req.user.id, str(body.handle, 200) || title),
+        metafields: normalizeMetafields(body.metafields),
         vendor: str(body.vendor, 120),
         productType: str(body.product_type, 120),
         tags: str(body.tags, 500),
@@ -211,6 +431,89 @@ router.put(
     });
     if (!existing) throw new ApiError(404, 'Product not found.', 'NOT_FOUND');
 
+    // ---- Edit a product together with all of its variants ----
+    if (Array.isArray(body.option_names) && body.option_names.length) {
+      const merged = { ...mapProduct(existing), ...body };
+      requireFields(merged, ['title', 'category_id']);
+      const { category, gstRate } = await resolveCategoryAndTax(merged, req.user.id);
+      const { names, variants } = resolveVariants(body);
+      const images = resolveImages({ ...merged, images: body.images !== undefined ? body.images : existing.images });
+      const metafields = normalizeMetafields(body.metafields);
+      const status = validators.oneOf(merged.status || 'active', ['active', 'draft', 'archived'], 'Status');
+
+      const group = await prisma.product.findMany({
+        where: { sellerId: req.user.id, handle: existing.handle },
+        orderBy: { id: 'asc' },
+      });
+      if (!group.some((p) => p.id === existing.id)) group.push(existing);
+      const onShopify = group.find((p) => p.shopifyProductId);
+      const oldNames = group.find((p) => p.optionNames?.length)?.optionNames || [];
+      if (onShopify && oldNames.join('|').toLowerCase() !== names.join('|').toLowerCase()) {
+        throw new ApiError(
+          409,
+          'Option names cannot be changed once the product is on Shopify. Add values to the existing options, or create a new product.',
+          'OPTIONS_LOCKED',
+        );
+      }
+      const groupIds = new Set(group.map((p) => p.id));
+      for (const v of variants) {
+        if (v.id && !groupIds.has(v.id)) throw new ApiError(400, 'One of the variants does not belong to this product.', 'INVALID_VARIANTS');
+      }
+      await skuTaken(req.user.id, variants.map((v) => v.sku), [...groupIds]);
+
+      const keepIds = new Set(variants.filter((v) => v.id).map((v) => v.id));
+      const removed = group.filter((p) => !keepIds.has(p.id));
+      const base = shared(merged, category, gstRate, images, metafields);
+
+      // Variants taken off the product are removed from Shopify first.
+      const shopifyProductId = group.find((p) => p.shopifyProductId)?.shopifyProductId;
+      let shopify = null;
+      if (shopifyProductId && removed.length) {
+        try {
+          const connection = await getConnection();
+          if (connection) {
+            const ids = removed.map((p) => p.shopifyVariantId).filter(Boolean);
+            if (ids.length && variants.length) await deleteVariants(connection, shopifyProductId, ids);
+          }
+        } catch (err) {
+          throw new ApiError(502, `A removed variant could not be deleted from Shopify, so nothing was changed: ${err.message}`, 'SHOPIFY_DELETE_FAILED');
+        }
+      }
+      if (removed.length) await prisma.product.deleteMany({ where: { id: { in: removed.map((p) => p.id) } } });
+
+      const saved = [];
+      for (const v of variants) {
+        const data = productData({
+          ...base,
+          sellerId: req.user.id,
+          handle: existing.handle,
+          sku: v.sku,
+          price: v.price,
+          compareAtPrice: v.compareAt,
+          stock: v.stock,
+          weightGrams: v.weight,
+          optionNames: names,
+          optionValues: v.values,
+          status,
+          shopifyProductId: shopifyProductId || null,
+        });
+        if (v.id) {
+          const { sellerId: _s, shopifyProductId: _p, shopifyVariantId: _v, ...updateData } = data;
+          saved.push(await prisma.product.update({ where: { id: v.id }, data: updateData }));
+        } else {
+          saved.push(await prisma.product.create({ data }));
+        }
+      }
+
+      if (shopifyProductId) shopify = await pushGroupSafely(saved[0], 'Updated');
+      const rows = await prisma.product.findMany({
+        where: { id: { in: saved.map((p) => p.id) } },
+        orderBy: { id: 'asc' },
+        include: { category: { select: { name: true } } },
+      });
+      return res.json({ product: mapProduct(rows[0]), variants: rows.map(mapProduct), shopify });
+    }
+
     const merged = {
       ...mapProduct(existing),
       ...body,
@@ -229,6 +532,7 @@ router.put(
         title: str(merged.title, 200),
         description: str(merged.description, 5000),
         handle: str(merged.handle, 200) || slugify(merged.title),
+        metafields: body.metafields !== undefined ? normalizeMetafields(body.metafields) : undefined,
         vendor: str(merged.vendor, 120),
         productType: str(merged.product_type, 120),
         tags: str(merged.tags, 500),
@@ -301,7 +605,19 @@ router.delete(
     let shopify = null;
     if (product.shopifyProductId) {
       const connection = await getConnection();
-      if (connection) {
+      // Other variants of the same Shopify product remain: remove only this one.
+      const siblings = await prisma.product.count({
+        where: { shopifyProductId: product.shopifyProductId, id: { not: product.id } },
+      });
+      if (connection && siblings > 0) {
+        try {
+          const result = await deleteVariants(connection, product.shopifyProductId, [product.shopifyVariantId]);
+          shopify = { ok: true, variant_only: true, ...result };
+          await logSync('product_push', { updated: 1 }, `Removed variant ${product.sku} of “${product.title}” from Shopify.`);
+        } catch (err) {
+          throw new ApiError(502, `This variant could not be removed from Shopify, so it was kept here: ${err.message}`, 'SHOPIFY_DELETE_FAILED');
+        }
+      } else if (connection) {
         try {
           const result = await deleteProduct(connection, product.shopifyProductId);
           shopify = { ok: true, ...result };
@@ -361,6 +677,8 @@ router.post(
     const errors = [...parsed.errors];
     let created = 0;
     let skipped = 0;
+    let updated = 0;
+    const handles = new Set();
 
     for (const row of parsed.rows) {
       const label = `Row ${row.line}`;
@@ -386,9 +704,41 @@ router.post(
       const gstRate = Number(gstDefaults[String(category.id)] ?? num(category.gstRate));
       const duplicate = await prisma.product.findFirst({
         where: { sellerId: req.user.id, sku: { equals: row.sku, mode: 'insensitive' } },
-        select: { id: true },
+        select: { id: true, images: true, imageUrl: true, optionNames: true },
       });
       if (duplicate) {
+        // Re-importing a product that was saved as separate rows: turn it into a variant.
+        if (row.option_names?.length && !(duplicate.optionNames || []).length) {
+          const hasImages = (duplicate.images || []).length > 0 || Boolean(duplicate.imageUrl);
+          const gallery = productData({
+            sellerId: req.user.id, categoryId: category.id, title: row.title, sku: row.sku, price: 0, images: row.images || [],
+          });
+          await prisma.product.update({
+            where: { id: duplicate.id },
+            data: {
+              title: row.title,
+              handle: row.handle || undefined,
+              optionNames: row.option_names,
+              optionValues: row.option_values,
+              ...(!hasImages && row.images?.length ? { images: gallery.images, imageUrl: gallery.imageUrl } : {}),
+            },
+          });
+          updated += 1;
+          continue;
+        }
+        // Re-importing a product that was saved without pictures: fill them in.
+        const hasImages = (duplicate.images || []).length > 0 || Boolean(duplicate.imageUrl);
+        if (!hasImages && row.images?.length) {
+          const gallery = productData({
+            sellerId: req.user.id, categoryId: category.id, title: row.title, sku: row.sku, price: 0, images: row.images,
+          });
+          await prisma.product.update({
+            where: { id: duplicate.id },
+            data: { images: gallery.images, imageUrl: gallery.imageUrl },
+          });
+          updated += 1;
+          continue;
+        }
         skipped += 1;
         errors.push({ row: row.line, message: `${label}: SKU ${row.sku} already exists and was skipped.` });
         continue;
@@ -411,21 +761,38 @@ router.post(
           weightGrams: row.grams ?? null,
           gstRate,
           imageUrl: row.image_url || null,
+          images: row.images || [],
+          optionNames: row.option_names || [],
+          optionValues: row.option_values || [],
           status: row.status || 'active',
         }),
       });
       created += 1;
+      handles.add(row.handle || row.sku);
     }
 
-    res.status(created > 0 ? 201 : 400).json({
-      ok: created > 0,
+    const productCount = handles.size;
+    const ok = created > 0 || updated > 0;
+    res.status(ok ? 201 : 400).json({
+      ok,
       created,
+      products: productCount,
+      updated,
       skipped,
       errors,
-      message:
-        created > 0
-          ? `${created} product${created === 1 ? '' : 's'} imported${skipped ? `, ${skipped} skipped` : ''}.`
-          : 'No products were imported. Please fix the errors below.',
+      message: ok
+        ? [
+            created
+              ? `${productCount} product${productCount === 1 ? '' : 's'} imported${
+                  created !== productCount ? ` (${created} variants)` : ''
+                }`
+              : '',
+            updated ? `${updated} existing variant${updated === 1 ? '' : 's'} updated with images` : '',
+            skipped ? `${skipped} skipped` : '',
+          ]
+            .filter(Boolean)
+            .join(', ') + '.'
+        : 'No products were imported. Please fix the errors below.',
     });
   }),
 );

@@ -135,6 +135,13 @@ model Product {
   imageUrl       String?  @map("image_url")
   // Ordered gallery: first entry is the featured image, the rest are extras.
   images         String[] @default([])
+  // Variants: rows of one seller sharing a `handle` are the variants of one
+  // product. optionNames (e.g. ["Size","Color"]) is the same on every row;
+  // optionValues (e.g. ["S","Blue"]) is this row's value for each option.
+  optionNames    String[] @default([]) @map("option_names")
+  optionValues   String[] @default([]) @map("option_values")
+  // Shopify metafields [{ namespace, key, type, value }], same on every row.
+  metafields     Json?
   status         String   @default("active")
   createdAt      DateTime @default(now()) @map("created_at")
   updatedAt      DateTime @default(now()) @updatedAt @map("updated_at")
@@ -155,6 +162,7 @@ model Product {
   @@unique([sellerId, sku])
   @@index([sku])
   @@index([shopifyVariantId])
+  @@index([sellerId, handle])
   @@index([sellerId, createdAt(sort: Desc)])
   @@map("products")
 }

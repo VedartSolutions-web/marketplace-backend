@@ -232,7 +232,11 @@ adminShopifyRouter.post(
     }
 
     const results = [];
+    const handledGroups = new Set(); // a variant product is pushed once, not once per variant
     for (const product of products) {
+      const groupKey = product.optionNames?.length ? `${product.sellerId}:${product.handle}` : null;
+      if (groupKey && handledGroups.has(groupKey)) continue;
+      if (groupKey) handledGroups.add(groupKey);
       try {
         const result = await pushProduct(product, connection, pushOptions);
         results.push({ ok: true, title: product.title, ...result });
