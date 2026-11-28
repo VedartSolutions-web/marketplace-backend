@@ -15,6 +15,7 @@ import { adminDashboard } from '../lib/dashboard.js';
 import { mapProduct } from '../lib/products.js';
 import { pushOrderStatusToShopify } from '../lib/shopifyFulfillment.js';
 import { sendPayoutEmail, sendInBackground } from '../lib/mailer.js';
+import { sendSellerDocument, DOCUMENT_KINDS } from '../lib/documents.js';
 
 const router = express.Router();
 router.use(requireAuth, requireAdmin);
@@ -81,6 +82,22 @@ router.patch(
   }),
 );
 
+// KYC documents of any seller (admin only).
+router.get(
+  '/sellers/:id/documents/:kind',
+  asyncHandler(async (req, res) => {
+    const id = Number(req.params.id);
+    const kind = req.params.kind;
+    if (!Number.isInteger(id) || !DOCUMENT_KINDS.includes(kind)) {
+      throw new ApiError(404, 'Document not found.', 'NOT_FOUND');
+    }
+    const profile = await prisma.sellerProfile.findUnique({ where: { userId: id } });
+    const relative = kind === 'pan' ? profile?.panDocPath : profile?.gstDocPath;
+    if (!relative) throw new ApiError(404, 'No document uploaded.', 'NOT_FOUND');
+    await sendSellerDocument(res, { relative, name: kind === 'pan' ? profile.panDocName : profile.gstDocName });
+  }),
+);
+
 router.get(
   '/sellers',
   asyncHandler(async (_req, res) => {
@@ -110,6 +127,9 @@ router.get(
           business_name: user.profile?.businessName || null,
           business_type: user.profile?.businessType || null,
           gstin: user.profile?.gstin || null,
+          pan: user.profile?.pan || null,
+          has_pan_document: Boolean(user.profile?.panDocPath),
+          has_gst_document: Boolean(user.profile?.gstDocPath),
           seller_phone: user.profile?.sellerPhone || null,
           shipping_mode: user.profile?.shippingMode || 'seller',
           business_city: user.profile?.businessCity || null,

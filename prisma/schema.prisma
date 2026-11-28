@@ -99,7 +99,17 @@ model SellerProfile {
   bankAccountNumber String? @map("bank_account_number")
   bankIfsc          String? @map("bank_ifsc")
   bankName          String? @map("bank_name")
+  bankAddress       String? @map("bank_address")
   bankUpi           String? @map("bank_upi")
+
+  // KYC documents. Files live in a private folder and are only served to the
+  // owner and to admins; the path is never sent to the browser.
+  panDocPath        String?   @map("pan_doc_path")
+  panDocName        String?   @map("pan_doc_name")
+  panDocUploadedAt  DateTime? @map("pan_doc_uploaded_at")
+  gstDocPath        String?   @map("gst_doc_path")
+  gstDocName        String?   @map("gst_doc_name")
+  gstDocUploadedAt  DateTime? @map("gst_doc_uploaded_at")
 
   // Step 5 — category wise default GST rates: { "<category_id>": 18 }
   gstDefaults Json @default("{}") @map("gst_defaults")

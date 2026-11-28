@@ -76,6 +76,8 @@ const keepRawBody = (req, _res, buf) => {
 // Only routes that really need big bodies get big limits; everything else is
 // capped small so unauthenticated endpoints can't be used to burn memory.
 const bigJson = express.json({ limit: '2.5mb', verify: keepRawBody });
+// KYC documents (PDF / photo up to 3 MB) arrive as base64, so they need more room.
+app.use('/api/seller/documents', express.json({ limit: '4.5mb', verify: keepRawBody }));
 app.use('/api/seller/products/image', bigJson);
 app.use('/api/seller/products/bulk', bigJson);
 app.use('/api/shopify/webhooks', bigJson);

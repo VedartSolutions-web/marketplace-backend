@@ -52,7 +52,7 @@ router.patch(
     if (belongs.fulfillmentBy === 'mechitrakar') {
       throw new ApiError(
         403,
-        'This order is fulfilled by Mechitrakar, so only the Mechitrakar team can update its status.',
+        'This order is fulfilled by MeChitrakar, so only the MeChitrakar team can update its status.',
         'MECHITRAKAR_FULFILLMENT',
       );
     }

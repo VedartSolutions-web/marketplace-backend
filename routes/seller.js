@@ -9,6 +9,8 @@ import { mapProfile, PROFILE_FIELD_MAP, PROFILE_REVERSE_MAP } from '../lib/profi
 import { fetchOrders } from '../lib/orderQueries.js';
 import { adminDashboard } from '../lib/dashboard.js';
 import { sendProfileCompleteEmail, sendInBackground } from '../lib/mailer.js';
+import { lookupIfsc } from '../lib/ifsc.js';
+import { saveSellerDocument, deleteSellerDocument, sendSellerDocument, DOCUMENT_KINDS } from '../lib/documents.js';
 
 const router = express.Router();
 router.use(requireAuth);
@@ -26,7 +28,7 @@ const FORMATTED_FIELDS = {
 };
 
 const COMPLETION_REQUIRED = [
-  'business_name', 'business_type', 'gstin',
+  'business_name', 'business_type', 'pan',
   'business_address', 'business_city', 'business_state', 'business_pincode',
   'seller_name', 'seller_phone',
   'pickup_address', 'pickup_city', 'pickup_state', 'pickup_pincode', 'pickup_phone',
@@ -37,6 +39,9 @@ const FIELD_LABELS = {
   business_name: 'Business name',
   business_type: 'Business type',
   gstin: 'GSTIN',
+  pan: 'PAN',
+  pan_document: 'PAN card document',
+  gst_document: 'GST certificate',
   business_address: 'Registered address',
   business_city: 'City',
   business_state: 'State',
@@ -101,6 +106,12 @@ router.put(
 
     for (const field of TEXT_FIELDS) {
       if (!(field in body)) continue;
+      // GSTIN is optional: leaving it blank just clears it. PAN is checked
+      // below (it is required), so a blank PAN is also reported there.
+      if ((field === 'gstin' || field === 'pan') && isEmpty(body[field])) {
+        updates[PROFILE_FIELD_MAP[field]] = null;
+        continue;
+      }
       const validatorKey = FORMATTED_FIELDS[field];
       updates[PROFILE_FIELD_MAP[field]] = validatorKey
         ? validators[validatorKey](body[field])
@@ -131,7 +142,35 @@ router.put(
       updates.gstDefaults = cleaned;
     }
 
+    // ---- KYC rules: PAN + PAN card are compulsory; GSTIN is optional, but if
+    // one is given the GST certificate must be uploaded too.
     const markingComplete = body.complete === true;
+    const mergedPan = 'pan' in updates ? updates.pan : existing.pan;
+    const mergedGstin = 'gstin' in updates ? updates.gstin : existing.gstin;
+    const gstinCleared = 'gstin' in updates && updates.gstin === null;
+    const hasGstDoc = Boolean(existing.gstDocPath) && !gstinCleared;
+    if (markingComplete || 'pan' in body || 'gstin' in body) {
+      if (!mergedPan) {
+        throw new ApiError(400, 'Enter your PAN. It is required.', 'PAN_REQUIRED');
+      }
+      if (!existing.panDocPath) {
+        throw new ApiError(400, 'Upload a copy of your PAN card. It is required.', 'PAN_DOCUMENT_REQUIRED');
+      }
+      if (mergedGstin && !hasGstDoc) {
+        throw new ApiError(
+          400,
+          'You entered a GSTIN, so please upload your GST certificate too.',
+          'GST_DOCUMENT_REQUIRED',
+        );
+      }
+    }
+    if (gstinCleared) {
+      // No GSTIN any more: the old certificate no longer applies.
+      updates.gstDocPath = null;
+      updates.gstDocName = null;
+      updates.gstDocUploadedAt = null;
+    }
+
     if (markingComplete) {
       const merged = { ...mapProfile(existing) };
       for (const [camel, value] of Object.entries(updates)) {
@@ -164,6 +203,7 @@ router.put(
     }
 
     const profile = await prisma.sellerProfile.update({ where: { userId }, data: updates });
+    if (gstinCleared && existing.gstDocPath) await deleteSellerDocument(existing.gstDocPath);
     const justCompleted = markingComplete && existing.status !== 'complete';
 
     const result = await profileWithDefaults(userId);
@@ -177,6 +217,59 @@ router.put(
       );
     }
     res.json({ ...result, justCompleted, shipping_mode: profile.shippingMode });
+  }),
+);
+
+// Verifies an IFSC code against the public bank directory and returns the bank
+// name and branch address, so the form can fill them in.
+router.get(
+  '/ifsc/:code',
+  asyncHandler(async (req, res) => {
+    res.json({ ifsc: await lookupIfsc(req.params.code) });
+  }),
+);
+
+// ---- KYC documents --------------------------------------------------------
+// Uploaded as { kind: 'pan' | 'gst', data: <base64 / data URL>, filename }.
+router.post(
+  '/documents',
+  asyncHandler(async (req, res) => {
+    if (req.user.role === 'admin') {
+      throw new ApiError(400, 'Administrator accounts do not have a seller profile.', 'NOT_SELLER');
+    }
+    const kind = String(req.body?.kind || '');
+    if (!DOCUMENT_KINDS.includes(kind)) throw new ApiError(400, 'Choose PAN or GST for the document type.', 'BAD_DOCUMENT');
+    const existing = await getOrCreateProfile(req.user.id);
+    const saved = await saveSellerDocument({
+      userId: req.user.id,
+      kind,
+      data: req.body?.data,
+      filename: req.body?.filename,
+    });
+    const previous = kind === 'pan' ? existing.panDocPath : existing.gstDocPath;
+    await prisma.sellerProfile.update({
+      where: { userId: req.user.id },
+      data:
+        kind === 'pan'
+          ? { panDocPath: saved.path, panDocName: saved.name, panDocUploadedAt: new Date() }
+          : { gstDocPath: saved.path, gstDocName: saved.name, gstDocUploadedAt: new Date() },
+    });
+    if (previous) await deleteSellerDocument(previous);
+    res.status(201).json(await profileWithDefaults(req.user.id));
+  }),
+);
+
+// A seller can open their own documents. Needs the login token, so the browser
+// fetches it as a file and shows it (the path is never exposed).
+router.get(
+  '/documents/:kind',
+  asyncHandler(async (req, res) => {
+    const kind = req.params.kind;
+    if (!DOCUMENT_KINDS.includes(kind)) throw new ApiError(404, 'Document not found.', 'NOT_FOUND');
+    const profile = await getOrCreateProfile(req.user.id);
+    const relative = kind === 'pan' ? profile.panDocPath : profile.gstDocPath;
+    if (!relative) throw new ApiError(404, 'No document uploaded yet.', 'NOT_FOUND');
+    await sendSellerDocument(res, { relative, name: kind === 'pan' ? profile.panDocName : profile.gstDocName });
   }),
 );
 
