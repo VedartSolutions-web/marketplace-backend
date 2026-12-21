@@ -16,6 +16,7 @@ import {
   normalizeMetafields,
 } from '../lib/products.js';
 import { saveUploadedImage } from '../lib/uploads.js';
+import { GST_RATES, CURRENT_GST_RATES, findUsableType, rateFor } from '../lib/productTypes.js';
 import {
   getConnection,
   pushProduct,
@@ -28,7 +29,6 @@ import {
 const router = express.Router();
 router.use(requireAuth);
 
-const GST_RATES = [0, 5, 12, 18, 28];
 
 export { mapProduct, slugify, productData };
 
@@ -160,10 +160,30 @@ function resolveImages(body) {
   return images;
 }
 
-async function resolveCategoryAndTax(body, sellerId) {
+/**
+ * Category + tax for a product. Two ways:
+ *  - product_type_id: the type decides the HSN code and the GST rate (the rate
+ *    can depend on the price, so use taxFor(price) for every variant);
+ *  - no type ("Other"): gst_rate from the form, else the seller's category
+ *    default, with the seller's default HSN when its rate matches.
+ * `keepTypeId` lets a product keep a type an admin has since switched off.
+ */
+async function resolveCategoryAndTax(body, sellerId, { keepTypeId = null } = {}) {
   const categoryId = validators.int(body.category_id, 'Category', { min: 1 });
   const category = await prisma.category.findUnique({ where: { id: categoryId } });
   if (!category) throw new ApiError(400, 'Choose a valid category.', 'INVALID_CATEGORY');
+
+  const typeId = body.product_type_id;
+  if (typeId !== undefined && typeId !== null && typeId !== '') {
+    const type =
+      keepTypeId && Number(typeId) === keepTypeId
+        ? (await prisma.productType.findFirst({ where: { id: keepTypeId, categoryId } })) ||
+          (await findUsableType(typeId, categoryId))
+        : await findUsableType(typeId, categoryId);
+    const hsn = { code: type.hsnCode, description: type.name };
+    const taxFor = (price) => ({ gstRate: rateFor(type, price), hsn, productTypeId: type.id });
+    return { category, type, gstRate: num(type.gstRate), hsn, taxFor };
+  }
 
   let gstRate = body.gst_rate;
   if (gstRate === undefined || gstRate === null || gstRate === '') {
@@ -176,10 +196,27 @@ async function resolveCategoryAndTax(body, sellerId) {
   }
   const rate = Number(gstRate);
   if (!GST_RATES.includes(rate)) {
-    throw new ApiError(400, 'GST rate must be one of 0, 5, 12, 18 or 28.', 'INVALID_GST');
+    throw new ApiError(400, `GST rate must be one of ${CURRENT_GST_RATES.join(', ')}%.`, 'INVALID_GST');
   }
-  return { category, gstRate: rate };
+  // The seller's default HSN for this category, when the GST rate still matches it.
+  const hsnProfile = await prisma.sellerProfile.findUnique({
+    where: { userId: sellerId },
+    select: { hsnDefaults: true },
+  });
+  const snapshot = (hsnProfile?.hsnDefaults || {})[String(categoryId)];
+  const hsn = snapshot && Number(snapshot.rate) === rate ? { code: snapshot.code, description: snapshot.description } : null;
+  // Without a type, the HSN is cleared rather than left over from an old type.
+  const taxFor = () => ({ gstRate: rate, hsn: hsn || { code: null, description: null }, productTypeId: null });
+  return { category, type: null, gstRate: rate, hsn, taxFor };
 }
+
+/** Tax fields for productData / prisma from a taxFor() result. */
+const taxFields = (tax) => ({
+  gstRate: tax.gstRate,
+  hsnCode: tax.hsn?.code ?? null,
+  hsnDescription: tax.hsn?.description ?? null,
+  productTypeId: tax.productTypeId,
+});
 
 
 /**
@@ -257,13 +294,16 @@ async function skuTaken(sellerId, skus, ignoreIds = []) {
   if (clash) throw new ApiError(409, `SKU ${clash.sku} is already used by another product.`, 'DUPLICATE_SKU');
 }
 
-const shared = (body, category, gstRate, images, metafields) => ({
+const shared = (body, category, gstRate, images, metafields, hsn = null, type = null) => ({
+  hsnCode: hsn?.code,
+  hsnDescription: hsn?.description,
   sellerId: undefined,
   categoryId: category.id,
   title: str(body.title, 200),
   description: str(body.description, 5000),
   vendor: str(body.vendor, 120),
-  productType: str(body.product_type, 120),
+  // Shopify "Product type": the seller's text, else the chosen type's name.
+  productType: str(body.product_type, 120) || type?.name || null,
   tags: str(body.tags, 500),
   gstRate,
   images,
@@ -296,7 +336,7 @@ router.post(
     // ---- Product with options (Size / Color …): one row per variant ----
     if (Array.isArray(body.option_names) && body.option_names.length) {
       requireFields(body, ['title', 'category_id']);
-      const { category, gstRate } = await resolveCategoryAndTax(body, req.user.id);
+      const { category, gstRate, hsn, type, taxFor } = await resolveCategoryAndTax(body, req.user.id);
       const { names, variants } = resolveVariants(body);
       const images = resolveImages(body);
       const metafields = normalizeMetafields(body.metafields);
@@ -305,7 +345,7 @@ router.post(
         : 'active';
       await skuTaken(req.user.id, variants.map((v) => v.sku));
       const handle = await uniqueHandle(req.user.id, str(body.handle, 200) || body.title);
-      const base = shared(body, category, gstRate, images, metafields);
+      const base = shared(body, category, gstRate, images, metafields, hsn, type);
 
       const created = [];
       for (const v of variants) {
@@ -313,6 +353,7 @@ router.post(
           await prisma.product.create({
             data: productData({
               ...base,
+              ...taxFields(taxFor(v.price)),
               sellerId: req.user.id,
               handle,
               sku: v.sku,
@@ -343,7 +384,7 @@ router.post(
     }
 
     requireFields(body, ['title', 'sku', 'price', 'category_id']);
-    const { category, gstRate } = await resolveCategoryAndTax(body, req.user.id);
+    const { category, type, taxFor } = await resolveCategoryAndTax(body, req.user.id);
 
     const title = str(body.title, 200);
     const sku = str(body.sku, 80);
@@ -371,14 +412,14 @@ router.post(
         handle: await uniqueHandle(req.user.id, str(body.handle, 200) || title),
         metafields: normalizeMetafields(body.metafields),
         vendor: str(body.vendor, 120),
-        productType: str(body.product_type, 120),
+        productType: str(body.product_type, 120) || type?.name || null,
         tags: str(body.tags, 500),
         sku,
         price,
         compareAtPrice: compareAt,
         stock,
         weightGrams: weight,
-        gstRate,
+        ...taxFields(taxFor(price)),
         imageUrl: str(body.image_url, 500),
         images,
         status,
@@ -435,7 +476,9 @@ router.put(
     if (Array.isArray(body.option_names) && body.option_names.length) {
       const merged = { ...mapProduct(existing), ...body };
       requireFields(merged, ['title', 'category_id']);
-      const { category, gstRate } = await resolveCategoryAndTax(merged, req.user.id);
+      const { category, gstRate, hsn, type, taxFor } = await resolveCategoryAndTax(merged, req.user.id, {
+        keepTypeId: existing.productTypeId,
+      });
       const { names, variants } = resolveVariants(body);
       const images = resolveImages({ ...merged, images: body.images !== undefined ? body.images : existing.images });
       const metafields = normalizeMetafields(body.metafields);
@@ -463,7 +506,7 @@ router.put(
 
       const keepIds = new Set(variants.filter((v) => v.id).map((v) => v.id));
       const removed = group.filter((p) => !keepIds.has(p.id));
-      const base = shared(merged, category, gstRate, images, metafields);
+      const base = shared(merged, category, gstRate, images, metafields, hsn, type);
 
       // Variants taken off the product are removed from Shopify first.
       const shopifyProductId = group.find((p) => p.shopifyProductId)?.shopifyProductId;
@@ -485,6 +528,7 @@ router.put(
       for (const v of variants) {
         const data = productData({
           ...base,
+          ...taxFields(taxFor(v.price)),
           sellerId: req.user.id,
           handle: existing.handle,
           sku: v.sku,
@@ -519,7 +563,10 @@ router.put(
       ...body,
     };
     requireFields(merged, ['title', 'sku', 'price', 'category_id']);
-    const { category, gstRate } = await resolveCategoryAndTax(merged, req.user.id);
+    const { category, type, taxFor } = await resolveCategoryAndTax(merged, req.user.id, {
+      keepTypeId: existing.productTypeId,
+    });
+    const price = validators.money(merged.price, 'Price');
     const images = resolveImages({
       ...merged,
       images: body.images !== undefined ? body.images : existing.images,
@@ -534,10 +581,10 @@ router.put(
         handle: str(merged.handle, 200) || slugify(merged.title),
         metafields: body.metafields !== undefined ? normalizeMetafields(body.metafields) : undefined,
         vendor: str(merged.vendor, 120),
-        productType: str(merged.product_type, 120),
+        productType: str(merged.product_type, 120) || type?.name || null,
         tags: str(merged.tags, 500),
         sku: str(merged.sku, 80),
-        price: validators.money(merged.price, 'Price'),
+        price,
         compareAtPrice:
           merged.compare_at_price === null || merged.compare_at_price === ''
             ? null
@@ -547,7 +594,7 @@ router.put(
           merged.weight_grams === null || merged.weight_grams === ''
             ? null
             : validators.int(merged.weight_grams, 'Weight', { min: 1, max: 100000 }),
-        gstRate,
+        ...taxFields(taxFor(price)),
         imageUrl: images[0] || null,
         images,
         status: validators.oneOf(merged.status || 'active', ['active', 'draft', 'archived'], 'Status'),
@@ -665,14 +712,16 @@ router.post(
       throw new ApiError(400, 'No product rows were found in this CSV.', 'EMPTY_CSV');
     }
 
-    const [categories, profile] = await Promise.all([
+    const [categories, profile, types] = await Promise.all([
       prisma.category.findMany(),
       prisma.sellerProfile.findUnique({
         where: { userId: req.user.id },
-        select: { gstDefaults: true },
+        select: { gstDefaults: true, hsnDefaults: true },
       }),
+      prisma.productType.findMany({ where: { active: true } }),
     ]);
     const gstDefaults = profile?.gstDefaults || {};
+    const hsnDefaults = profile?.hsnDefaults || {};
 
     const errors = [...parsed.errors];
     let created = 0;
@@ -701,7 +750,13 @@ router.post(
         categories.find((c) => c.slug === 'other') ||
         categories[0];
 
-      const gstRate = Number(gstDefaults[String(category.id)] ?? num(category.gstRate));
+      // A "Type" column that names one of the category's product types sets
+      // the HSN and GST from that type; otherwise the category defaults apply.
+      const typeName = String(row.product_type || '').trim().toLowerCase();
+      const type = typeName
+        ? types.find((t) => t.categoryId === category.id && t.name.toLowerCase() === typeName)
+        : null;
+      const gstRate = type ? rateFor(type, row.price) : Number(gstDefaults[String(category.id)] ?? num(category.gstRate));
       const duplicate = await prisma.product.findFirst({
         where: { sellerId: req.user.id, sku: { equals: row.sku, mode: 'insensitive' } },
         select: { id: true, images: true, imageUrl: true, optionNames: true },
@@ -764,6 +819,12 @@ router.post(
           images: row.images || [],
           optionNames: row.option_names || [],
           optionValues: row.option_values || [],
+          // The seller's default HSN for the category, when its rate still matches.
+          ...(() => {
+            if (type) return { hsnCode: type.hsnCode, hsnDescription: type.name, productTypeId: type.id };
+            const h = hsnDefaults[String(category.id)];
+            return h && Number(h.rate) === gstRate ? { hsnCode: h.code, hsnDescription: h.description } : {};
+          })(),
           status: row.status || 'active',
         }),
       });

@@ -10,7 +10,17 @@ import { fetchOrders } from '../lib/orderQueries.js';
 import { adminDashboard } from '../lib/dashboard.js';
 import { sendProfileCompleteEmail, sendInBackground } from '../lib/mailer.js';
 import { lookupIfsc } from '../lib/ifsc.js';
+import { findUsableHsn, hsnSnapshot } from '../lib/hsn.js';
 import { saveSellerDocument, deleteSellerDocument, sendSellerDocument, DOCUMENT_KINDS } from '../lib/documents.js';
+import {
+  PARTNER_KEYS,
+  getPartner,
+  partnerOptions,
+  testCredentials,
+  forgetSellerToken,
+} from '../lib/couriers.js';
+import { encryptSecret, decryptSecret } from '../lib/secrets.js';
+import { GST_RATES, CURRENT_GST_RATES } from '../lib/productTypes.js';
 
 const router = express.Router();
 router.use(requireAuth);
@@ -32,6 +42,7 @@ const COMPLETION_REQUIRED = [
   'business_address', 'business_city', 'business_state', 'business_pincode',
   'seller_name', 'seller_phone',
   'pickup_address', 'pickup_city', 'pickup_state', 'pickup_pincode', 'pickup_phone',
+  'shipping_partner',
   'bank_account_name', 'bank_account_number', 'bank_ifsc',
 ];
 
@@ -53,6 +64,7 @@ const FIELD_LABELS = {
   pickup_state: 'Pickup state',
   pickup_pincode: 'Pickup PIN code',
   pickup_phone: 'Pickup phone',
+  shipping_partner: 'Shipping partner',
   bank_account_name: 'Account holder name',
   bank_account_number: 'Account number',
   bank_ifsc: 'IFSC code',
@@ -80,9 +92,88 @@ async function profileWithDefaults(userId) {
       existing !== undefined ? Number(existing) : num(category.gstRate);
   }
   return {
-    profile: { ...mapProfile(profile), gst_defaults: gstDefaults },
+    profile: { ...mapProfile(profile), gst_defaults: gstDefaults, hsn_defaults: profile.hsnDefaults || {} },
     profileComplete: profile.status === 'complete',
   };
+}
+
+/**
+ * Reads the shipping partner fields of a profile update. Credentials are
+ * checked with the courier before they are stored (encrypted). A courier that
+ * is down does not block the save: the error is kept and shown to the seller.
+ */
+async function shippingPartnerUpdates(body, existing, userId) {
+  const touched = ['shipping_partner', 'shipping_partner_name', 'shipping_api_email', 'shipping_api_secret'].some(
+    (k) => k in body,
+  );
+  if (!touched) return {};
+
+  const updates = {};
+  const key = 'shipping_partner' in body ? str(body.shipping_partner, 30) : existing.shippingPartner;
+  if (key && !PARTNER_KEYS.includes(key)) {
+    throw new ApiError(400, 'Choose a shipping partner from the list.', 'INVALID_SHIPPING_PARTNER');
+  }
+  const partner = getPartner(key);
+  const changedPartner = (key || null) !== (existing.shippingPartner || null);
+  updates.shippingPartner = key || null;
+
+  if (key === 'other') {
+    const name = 'shipping_partner_name' in body ? str(body.shipping_partner_name, 80) : existing.shippingPartnerName;
+    if (!name) throw new ApiError(400, 'Enter the name of your courier.', 'SHIPPING_PARTNER_NAME_REQUIRED');
+    updates.shippingPartnerName = name;
+  } else {
+    updates.shippingPartnerName = null;
+  }
+
+  if (!partner?.api) {
+    // No tracking API for this courier: nothing to keep.
+    Object.assign(updates, {
+      shippingApiEmail: null,
+      shippingApiSecret: null,
+      shippingApiVerifiedAt: null,
+      shippingApiError: null,
+    });
+    forgetSellerToken(userId);
+    return updates;
+  }
+
+  const needsEmail = partner.credentials.includes('email');
+  const email = needsEmail
+    ? 'shipping_api_email' in body
+      ? isEmpty(body.shipping_api_email) ? null : validators.email(body.shipping_api_email)
+      : changedPartner ? null : existing.shippingApiEmail
+    : null;
+  const newSecret = isEmpty(body.shipping_api_secret) ? null : String(body.shipping_api_secret).trim().slice(0, 500);
+  // Keep the saved secret when the field is left blank, unless the courier changed.
+  const secret = newSecret || (changedPartner ? null : decryptSecret(existing.shippingApiSecret));
+
+  updates.shippingApiEmail = email;
+  if (!secret || (needsEmail && !email)) {
+    // Credentials are optional: without them customers get the courier link.
+    if (newSecret && needsEmail && !email) {
+      throw new ApiError(400, 'Enter the Shiprocket API user email too.', 'SHIPPING_API_EMAIL_REQUIRED');
+    }
+    Object.assign(updates, { shippingApiSecret: null, shippingApiVerifiedAt: null, shippingApiError: null });
+    forgetSellerToken(userId);
+    return updates;
+  }
+
+  const credsChanged =
+    Boolean(newSecret) || changedPartner || (email || null) !== (existing.shippingApiEmail || null);
+  if (!credsChanged) return updates;
+
+  forgetSellerToken(userId);
+  updates.shippingApiSecret = encryptSecret(secret);
+  try {
+    await testCredentials({ partnerKey: key, email, secret });
+    updates.shippingApiVerifiedAt = new Date();
+    updates.shippingApiError = null;
+  } catch (err) {
+    if (err?.code === 'COURIER_AUTH_FAILED') throw err; // wrong credentials: don't save them
+    updates.shippingApiVerifiedAt = null;
+    updates.shippingApiError = String(err.message || 'Could not check the credentials.').slice(0, 300);
+  }
+  return updates;
 }
 
 router.get(
@@ -126,20 +217,53 @@ router.put(
       );
     }
 
+    Object.assign(updates, await shippingPartnerUpdates(body, existing, userId));
+
     if (body.gst_defaults && typeof body.gst_defaults === 'object') {
       const cleaned = {};
       const categories = await prisma.category.findMany({ select: { id: true, gstRate: true } });
-      const allowedRates = [0, 5, 12, 18, 28];
+      const allowedRates = GST_RATES;
       for (const category of categories) {
         const raw = body.gst_defaults[String(category.id)];
         if (raw === undefined || raw === null || raw === '') continue;
         const rate = Number(raw);
         if (!allowedRates.includes(rate)) {
-          throw new ApiError(400, `GST rate ${raw} is not allowed. Use 0, 5, 12, 18 or 28.`, 'INVALID_GST');
+          throw new ApiError(400, `GST rate ${raw} is not allowed. Use ${CURRENT_GST_RATES.join(', ')}%.`, 'INVALID_GST');
         }
         cleaned[String(category.id)] = rate;
       }
       updates.gstDefaults = cleaned;
+    }
+
+    // Product types the seller sells: ids of active types (any category).
+    if (Array.isArray(body.product_type_ids)) {
+      const ids = [...new Set(body.product_type_ids.map(Number).filter(Number.isInteger))].slice(0, 500);
+      const found = ids.length
+        ? await prisma.productType.findMany({ where: { id: { in: ids }, active: true }, select: { id: true } })
+        : [];
+      updates.productTypeIds = found.map((t) => t.id).sort((a, b) => a - b);
+    }
+
+    // HSN chosen per category ({ categoryId: hsnId | '' }). The profile keeps a
+    // copy of the code, description and rate, and the category's default GST
+    // rate follows the HSN rate so the two can never disagree.
+    if (body.hsn_defaults && typeof body.hsn_defaults === 'object') {
+      const cleaned = {};
+      const rates = { ...(updates.gstDefaults || existing.gstDefaults || {}) };
+      const categories = await prisma.category.findMany({ select: { id: true } });
+      for (const category of categories) {
+        const raw = body.hsn_defaults[String(category.id)];
+        if (raw === undefined || raw === null || raw === '') continue;
+        const row = await findUsableHsn(req.user.id, raw);
+        if (!row) {
+          throw new ApiError(400, 'One of the selected HSN codes is no longer available. Please choose again.', 'INVALID_HSN');
+        }
+        const snapshot = hsnSnapshot(row);
+        cleaned[String(category.id)] = snapshot;
+        rates[String(category.id)] = snapshot.rate;
+      }
+      updates.hsnDefaults = cleaned;
+      updates.gstDefaults = rates;
     }
 
     // ---- KYC rules: PAN + PAN card are compulsory; GSTIN is optional, but if
@@ -176,7 +300,11 @@ router.put(
       for (const [camel, value] of Object.entries(updates)) {
         merged[PROFILE_REVERSE_MAP[camel] || camel] = value;
       }
+      if ('shippingPartner' in updates) merged.shipping_partner = updates.shippingPartner;
       const missing = COMPLETION_REQUIRED.filter((field) => isEmpty(merged[field]));
+      const partnerKey = 'shippingPartner' in updates ? updates.shippingPartner : existing.shippingPartner;
+      const partnerName = 'shippingPartnerName' in updates ? updates.shippingPartnerName : existing.shippingPartnerName;
+      if (partnerKey === 'other' && isEmpty(partnerName)) missing.push('shipping_partner');
       if (missing.length) {
         throw new ApiError(
           400,
@@ -226,6 +354,44 @@ router.get(
   '/ifsc/:code',
   asyncHandler(async (req, res) => {
     res.json({ ifsc: await lookupIfsc(req.params.code) });
+  }),
+);
+
+// ---- Shipping partner --------------------------------------------------------
+router.get(
+  '/shipping-partners',
+  asyncHandler(async (_req, res) => {
+    res.json({ partners: partnerOptions() });
+  }),
+);
+
+// Re-checks the saved courier credentials (e.g. after fixing them on the
+// courier's side) and records the result.
+router.post(
+  '/shipping-partner/test',
+  asyncHandler(async (req, res) => {
+    const profile = await getOrCreateProfile(req.user.id);
+    const partner = getPartner(profile.shippingPartner);
+    const secret = decryptSecret(profile.shippingApiSecret);
+    if (!partner?.api || !secret) {
+      throw new ApiError(400, 'Save your courier API details first.', 'NO_COURIER_CREDENTIALS');
+    }
+    forgetSellerToken(req.user.id);
+    let result;
+    try {
+      result = await testCredentials({ partnerKey: partner.key, email: profile.shippingApiEmail, secret });
+      await prisma.sellerProfile.update({
+        where: { userId: req.user.id },
+        data: { shippingApiVerifiedAt: new Date(), shippingApiError: null },
+      });
+    } catch (err) {
+      await prisma.sellerProfile.update({
+        where: { userId: req.user.id },
+        data: { shippingApiVerifiedAt: null, shippingApiError: String(err.message).slice(0, 300) },
+      });
+      throw err;
+    }
+    res.json({ ...result, ...(await profileWithDefaults(req.user.id)) });
   }),
 );
 

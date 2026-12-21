@@ -8,10 +8,13 @@ import path from 'node:path';
 
 import authRoutes from './routes/auth.js';
 import sellerRoutes, { categoriesRouter } from './routes/seller.js';
+import hsnRoutes from './routes/hsn.js';
+import productTypeRoutes from './routes/productTypes.js';
 import productRoutes from './routes/products.js';
 import sellerOrderRoutes from './routes/sellerOrders.js';
 import adminRoutes from './routes/admin.js';
 import integrationRoutes from './routes/integrations.js';
+import trackRoutes from './routes/track.js';
 import { adminShopifyRouter, webhookRouter } from './routes/shopify.js';
 import { errorHandler, notFoundHandler } from './lib/http.js';
 import { normaliseShopDomain } from './lib/shopify.js';
@@ -98,6 +101,12 @@ app.use(
   '/api/auth',
   limiter(15 * 60 * 1000, 30, 'Too many attempts. Please wait a few minutes and try again.'),
 );
+// Public order tracking: each lookup needs the order's email/phone, and this
+// keeps anyone from guessing those at scale.
+app.use(
+  '/api/track',
+  limiter(15 * 60 * 1000, 20, 'Too many tracking requests. Please wait a few minutes and try again.'),
+);
 // General safety net. Shopify webhooks and the integration key are exempt: they
 // authenticate themselves and legitimately arrive in bursts.
 app.use(
@@ -137,6 +146,8 @@ app.get('/api/health', async (_req, res) => {
 
 app.use('/api/auth', authRoutes);
 app.use('/api/categories', categoriesRouter);
+app.use('/api/hsn', hsnRoutes);
+app.use('/api/product-types', productTypeRoutes);
 app.use('/api/seller/products', productRoutes);
 app.use('/api/seller/orders', sellerOrderRoutes);
 app.use('/api/seller', sellerRoutes);
@@ -145,6 +156,7 @@ app.use('/api/admin', adminRoutes);
 // Public webhooks first: they authenticate with Shopify's HMAC, not a session.
 app.use('/api/shopify/webhooks', webhookRouter);
 app.use('/api/integrations', integrationRoutes);
+app.use('/api/track', trackRoutes);
 
 app.use('/api', notFoundHandler);
 

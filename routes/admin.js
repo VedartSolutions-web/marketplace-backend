@@ -16,6 +16,9 @@ import { mapProduct } from '../lib/products.js';
 import { pushOrderStatusToShopify } from '../lib/shopifyFulfillment.js';
 import { sendPayoutEmail, sendInBackground } from '../lib/mailer.js';
 import { sendSellerDocument, DOCUMENT_KINDS } from '../lib/documents.js';
+import { mapHsn, parseHsn } from '../lib/hsn.js';
+import { mapProductType, parseProductType, parseRate, CURRENT_GST_RATES } from '../lib/productTypes.js';
+import { defaultsForCategory } from '../lib/productTypeDefaults.js';
 
 const router = express.Router();
 router.use(requireAuth, requireAdmin);
@@ -79,6 +82,217 @@ router.patch(
     if (!Number.isInteger(orderId)) throw new ApiError(404, 'Order not found.', 'NOT_FOUND');
     await updatePaymentStatus({ orderId, paymentStatus, actor: `admin:${req.user.id}` });
     res.json({ ok: true, order: await fetchOrderById(orderId) });
+  }),
+);
+
+// ---- HSN code list (platform list + what sellers added themselves) ----------
+router.get(
+  '/hsn',
+  asyncHandler(async (_req, res) => {
+    const rows = await prisma.hsnCode.findMany({
+      include: { seller: { select: { name: true } } },
+      orderBy: [{ sellerId: { sort: 'asc', nulls: 'first' } }, { code: 'asc' }],
+    });
+    res.json({ hsn: rows.map(mapHsn) });
+  }),
+);
+
+async function ensureFreeCode(code, ignoreId = null) {
+  const clash = await prisma.hsnCode.findFirst({
+    where: { code, sellerId: null, ...(ignoreId ? { id: { not: ignoreId } } : {}) },
+  });
+  if (clash) throw new ApiError(409, `HSN ${code} is already on the platform list.`, 'DUPLICATE_HSN');
+}
+
+router.post(
+  '/hsn',
+  asyncHandler(async (req, res) => {
+    const data = parseHsn(req.body);
+    await ensureFreeCode(data.code);
+    const row = await prisma.hsnCode.create({ data: { ...data, sellerId: null } });
+    res.status(201).json({ hsn: mapHsn(row) });
+  }),
+);
+
+// Paste many at once: one per line as  code, rate, description
+router.post(
+  '/hsn/bulk',
+  asyncHandler(async (req, res) => {
+    const lines = String(req.body?.text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (!lines.length) throw new ApiError(400, 'Paste at least one line: code, rate, description.', 'EMPTY');
+    if (lines.length > 2000) throw new ApiError(400, 'Add at most 2000 lines at a time.', 'TOO_MANY');
+    let created = 0;
+    const errors = [];
+    for (const [index, line] of lines.entries()) {
+      const match = line.match(/^([\d\s]+?)\s*[,;\t]\s*(\d+(?:\.\d+)?)\s*%?\s*[,;\t]\s*(.+)$/);
+      if (!match) {
+        errors.push({ line: index + 1, message: 'Use: code, rate, description' });
+        continue;
+      }
+      try {
+        const data = parseHsn({ code: match[1], gst_rate: match[2], description: match[3] });
+        await ensureFreeCode(data.code);
+        await prisma.hsnCode.create({ data: { ...data, sellerId: null } });
+        created += 1;
+      } catch (err) {
+        errors.push({ line: index + 1, message: err.message });
+      }
+    }
+    res.status(created ? 201 : 400).json({ ok: created > 0, created, errors });
+  }),
+);
+
+router.put(
+  '/hsn/:id',
+  asyncHandler(async (req, res) => {
+    const id = Number(req.params.id);
+    const existing = Number.isInteger(id) ? await prisma.hsnCode.findUnique({ where: { id } }) : null;
+    if (!existing) throw new ApiError(404, 'HSN code not found.', 'NOT_FOUND');
+    const data = parseHsn({
+      code: req.body.code ?? existing.code,
+      description: req.body.description ?? existing.description,
+      gst_rate: req.body.gst_rate ?? existing.gstRate,
+    });
+    const patch = { ...data };
+    if (typeof req.body.active === 'boolean') patch.active = req.body.active;
+    // Promote a seller-added entry to the platform list.
+    if (req.body.platform === true && existing.sellerId !== null) {
+      await ensureFreeCode(data.code, id);
+      patch.sellerId = null;
+    } else if (existing.sellerId === null) {
+      await ensureFreeCode(data.code, id);
+    }
+    const row = await prisma.hsnCode.update({
+      where: { id },
+      data: patch,
+      include: { seller: { select: { name: true } } },
+    });
+    res.json({ hsn: mapHsn(row) });
+  }),
+);
+
+router.delete(
+  '/hsn/:id',
+  asyncHandler(async (req, res) => {
+    const id = Number(req.params.id);
+    const existing = Number.isInteger(id) ? await prisma.hsnCode.findUnique({ where: { id } }) : null;
+    if (!existing) throw new ApiError(404, 'HSN code not found.', 'NOT_FOUND');
+    await prisma.hsnCode.delete({ where: { id } });
+    res.json({ ok: true });
+  }),
+);
+
+// ---- Product types: what a product is inside a category, with its HSN + GST --
+router.get(
+  '/product-types',
+  asyncHandler(async (_req, res) => {
+    const [rows, categories] = await Promise.all([
+      prisma.productType.findMany({
+        include: { category: { select: { name: true } }, _count: { select: { products: true } } },
+        orderBy: [{ categoryId: 'asc' }, { sortOrder: 'asc' }, { name: 'asc' }],
+      }),
+      prisma.category.findMany({ orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }] }),
+    ]);
+    res.json({
+      product_types: rows.map(mapProductType),
+      categories: categories.map((c) => ({
+        id: c.id,
+        name: c.name,
+        gst_rate: num(c.gstRate),
+        has_defaults: defaultsForCategory(c.name).length > 0,
+      })),
+      gst_rates: CURRENT_GST_RATES,
+    });
+  }),
+);
+
+router.post(
+  '/product-types',
+  asyncHandler(async (req, res) => {
+    const data = await parseProductType(req.body || {});
+    const row = await prisma.productType.create({ data, include: { category: { select: { name: true } } } });
+    res.status(201).json({ product_type: mapProductType(row) });
+  }),
+);
+
+// Adds the starter list (lib/productTypeDefaults.js) to categories whose names
+// match. Existing types with the same name are left alone.
+router.post(
+  '/product-types/load-defaults',
+  asyncHandler(async (req, res) => {
+    const only = Number(req.body?.category_id);
+    const categories = await prisma.category.findMany(Number.isInteger(only) && only > 0 ? { where: { id: only } } : {});
+    let created = 0;
+    for (const category of categories) {
+      const defaults = defaultsForCategory(category.name);
+      if (!defaults.length) continue;
+      const result = await prisma.productType.createMany({
+        data: defaults.map(([name, hsnCode, gstRate, priceLimit, gstRateAbove, note], i) => ({
+          categoryId: category.id,
+          name,
+          hsnCode,
+          gstRate,
+          priceLimit,
+          gstRateAbove,
+          note,
+          sortOrder: i + 1,
+        })),
+        skipDuplicates: true,
+      });
+      created += result.count;
+    }
+    res.json({ ok: true, created });
+  }),
+);
+
+router.put(
+  '/product-types/:id',
+  asyncHandler(async (req, res) => {
+    const id = Number(req.params.id);
+    const existing = Number.isInteger(id) ? await prisma.productType.findUnique({ where: { id } }) : null;
+    if (!existing) throw new ApiError(404, 'Product type not found.', 'NOT_FOUND');
+    const data = await parseProductType(req.body || {}, existing);
+    const row = await prisma.productType.update({
+      where: { id },
+      data,
+      include: { category: { select: { name: true } }, _count: { select: { products: true } } },
+    });
+    // Existing products keep the HSN and rate they were saved with; they pick
+    // up the new values the next time the seller saves them.
+    res.json({ product_type: mapProductType(row) });
+  }),
+);
+
+router.delete(
+  '/product-types/:id',
+  asyncHandler(async (req, res) => {
+    const id = Number(req.params.id);
+    const existing = Number.isInteger(id)
+      ? await prisma.productType.findUnique({ where: { id }, include: { _count: { select: { products: true } } } })
+      : null;
+    if (!existing) throw new ApiError(404, 'Product type not found.', 'NOT_FOUND');
+    if (existing._count.products > 0) {
+      throw new ApiError(
+        409,
+        `${existing._count.products} product(s) use “${existing.name}”. Hide it instead, so those products keep their HSN.`,
+        'PRODUCT_TYPE_IN_USE',
+      );
+    }
+    await prisma.productType.delete({ where: { id } });
+    res.json({ ok: true });
+  }),
+);
+
+// Category default GST rate (used when a product has no product type).
+router.put(
+  '/categories/:id/gst',
+  asyncHandler(async (req, res) => {
+    const id = Number(req.params.id);
+    const existing = Number.isInteger(id) ? await prisma.category.findUnique({ where: { id } }) : null;
+    if (!existing) throw new ApiError(404, 'Category not found.', 'NOT_FOUND');
+    const rate = parseRate(req.body?.gst_rate);
+    const row = await prisma.category.update({ where: { id }, data: { gstRate: rate } });
+    res.json({ category: { id: row.id, name: row.name, gst_rate: num(row.gstRate) } });
   }),
 );
 
