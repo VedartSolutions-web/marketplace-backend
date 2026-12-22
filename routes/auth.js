@@ -9,6 +9,7 @@ import {
   generateOtp,
   hashOtp,
   verifyToken,
+  ACCOUNT_REMOVED_MESSAGE,
 } from '../lib/auth.js';
 import { validators, str, requireFields } from '../lib/validate.js';
 import { sendOtpEmail, isMailConfigured, sendWelcomeEmail, sendInBackground } from '../lib/mailer.js';
@@ -251,6 +252,10 @@ router.post(
     if (!user || !passwordOk) {
       throw new ApiError(401, 'Incorrect email or password.', 'BAD_CREDENTIALS');
     }
+    if (user.role === 'seller') {
+      const profile = await prisma.sellerProfile.findUnique({ where: { userId: user.id }, select: { status: true } });
+      if (profile?.status === 'removed') throw new ApiError(403, ACCOUNT_REMOVED_MESSAGE, 'ACCOUNT_REMOVED');
+    }
     if (!user.emailVerifiedAt) {
       throw new ApiError(403, 'Please verify your email before signing in.', 'EMAIL_NOT_VERIFIED', {
         email: user.email,
@@ -275,6 +280,10 @@ router.get(
     }
     const user = await prisma.user.findUnique({ where: { id: Number(payload.sub) } });
     if (!user) throw new ApiError(401, 'Account not found.', 'NO_USER');
+    if (user.role === 'seller') {
+      const profile = await prisma.sellerProfile.findUnique({ where: { userId: user.id }, select: { status: true } });
+      if (profile?.status === 'removed') throw new ApiError(401, ACCOUNT_REMOVED_MESSAGE, 'ACCOUNT_REMOVED');
+    }
     const data = await sessionPayload(user);
     delete data.token;
     res.json(data);

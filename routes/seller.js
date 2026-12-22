@@ -235,15 +235,6 @@ router.put(
       updates.gstDefaults = cleaned;
     }
 
-    // Product types the seller sells: ids of active types (any category).
-    if (Array.isArray(body.product_type_ids)) {
-      const ids = [...new Set(body.product_type_ids.map(Number).filter(Number.isInteger))].slice(0, 500);
-      const found = ids.length
-        ? await prisma.productType.findMany({ where: { id: { in: ids }, active: true }, select: { id: true } })
-        : [];
-      updates.productTypeIds = found.map((t) => t.id).sort((a, b) => a - b);
-    }
-
     // HSN chosen per category ({ categoryId: hsnId | '' }). The profile keeps a
     // copy of the code, description and rate, and the category's default GST
     // rate follows the HSN rate so the two can never disagree.
@@ -264,6 +255,41 @@ router.put(
       }
       updates.hsnDefaults = cleaned;
       updates.gstDefaults = rates;
+    }
+
+    // Default product type per category (Default GST step): one type per
+    // category. Its HSN code and GST rate become that category's defaults, so
+    // new products, bulk uploads and products with no type all use them.
+    if (Array.isArray(body.product_type_ids)) {
+      const ids = [...new Set(body.product_type_ids.map(Number).filter(Number.isInteger))].slice(0, 500);
+      const found = ids.length
+        ? await prisma.productType.findMany({ where: { id: { in: ids }, active: true } })
+        : [];
+      const byCategory = new Map();
+      for (const id of ids) {
+        const type = found.find((t) => t.id === id);
+        if (type) byCategory.set(type.categoryId, type); // last one per category wins
+      }
+      const rates = { ...(existing.gstDefaults || {}), ...(updates.gstDefaults || {}) };
+      const hsns = { ...(updates.hsnDefaults || existing.hsnDefaults || {}) };
+      // A category whose type was taken away loses the type's HSN copy too.
+      for (const [cat, snap] of Object.entries(hsns)) {
+        if (snap?.product_type_id && !byCategory.has(Number(cat))) delete hsns[cat];
+      }
+      for (const [categoryId, type] of byCategory) {
+        const rate = num(type.gstRate);
+        rates[String(categoryId)] = rate;
+        hsns[String(categoryId)] = {
+          id: null,
+          product_type_id: type.id,
+          code: type.hsnCode,
+          description: type.name,
+          rate,
+        };
+      }
+      updates.productTypeIds = [...byCategory.values()].map((t) => t.id).sort((a, b) => a - b);
+      updates.gstDefaults = rates;
+      updates.hsnDefaults = hsns;
     }
 
     // ---- KYC rules: PAN + PAN card are compulsory; GSTIN is optional, but if

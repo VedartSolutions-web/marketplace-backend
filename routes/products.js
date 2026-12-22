@@ -17,6 +17,7 @@ import {
 } from '../lib/products.js';
 import { saveUploadedImage } from '../lib/uploads.js';
 import { GST_RATES, CURRENT_GST_RATES, findUsableType, rateFor } from '../lib/productTypes.js';
+import { findUsableHsn } from '../lib/hsn.js';
 import {
   getConnection,
   pushProduct,
@@ -173,6 +174,16 @@ async function resolveCategoryAndTax(body, sellerId, { keepTypeId = null } = {})
   const category = await prisma.category.findUnique({ where: { id: categoryId } });
   if (!category) throw new ApiError(400, 'Choose a valid category.', 'INVALID_CATEGORY');
 
+  // An HSN code picked on the Pricing & tax step decides HSN + GST rate.
+  if (body.hsn_id !== undefined && body.hsn_id !== null && body.hsn_id !== '') {
+    const row = await findUsableHsn(sellerId, body.hsn_id);
+    if (!row) throw new ApiError(400, 'That HSN code is no longer available. Please choose again.', 'INVALID_HSN');
+    const rate = num(row.gstRate);
+    const hsn = { code: row.code, description: row.description };
+    const taxFor = () => ({ gstRate: rate, hsn, productTypeId: null });
+    return { category, type: null, gstRate: rate, hsn, taxFor };
+  }
+
   const typeId = body.product_type_id;
   if (typeId !== undefined && typeId !== null && typeId !== '') {
     const type =
@@ -205,16 +216,16 @@ async function resolveCategoryAndTax(body, sellerId, { keepTypeId = null } = {})
   });
   const snapshot = (hsnProfile?.hsnDefaults || {})[String(categoryId)];
   const hsn = snapshot && Number(snapshot.rate) === rate ? { code: snapshot.code, description: snapshot.description } : null;
-  // Without a type, the HSN is cleared rather than left over from an old type.
-  const taxFor = () => ({ gstRate: rate, hsn: hsn || { code: null, description: null }, productTypeId: null });
+  // No HSN chosen: use the seller's category default if there is one, else
+  // leave the product's saved HSN as it is (undefined = not changed).
+  const taxFor = () => ({ gstRate: rate, hsn: hsn || undefined, productTypeId: null });
   return { category, type: null, gstRate: rate, hsn, taxFor };
 }
 
 /** Tax fields for productData / prisma from a taxFor() result. */
 const taxFields = (tax) => ({
   gstRate: tax.gstRate,
-  hsnCode: tax.hsn?.code ?? null,
-  hsnDescription: tax.hsn?.description ?? null,
+  ...(tax.hsn ? { hsnCode: tax.hsn.code ?? null, hsnDescription: tax.hsn.description ?? null } : {}),
   productTypeId: tax.productTypeId,
 });
 
@@ -753,9 +764,11 @@ router.post(
       // A "Type" column that names one of the category's product types sets
       // the HSN and GST from that type; otherwise the category defaults apply.
       const typeName = String(row.product_type || '').trim().toLowerCase();
-      const type = typeName
-        ? types.find((t) => t.categoryId === category.id && t.name.toLowerCase() === typeName)
-        : null;
+      const defaultTypeId = hsnDefaults[String(category.id)]?.product_type_id;
+      const type =
+        (typeName ? types.find((t) => t.categoryId === category.id && t.name.toLowerCase() === typeName) : null) ||
+        (defaultTypeId ? types.find((t) => t.id === defaultTypeId) : null) ||
+        null;
       const gstRate = type ? rateFor(type, row.price) : Number(gstDefaults[String(category.id)] ?? num(category.gstRate));
       const duplicate = await prisma.product.findFirst({
         where: { sellerId: req.user.id, sku: { equals: row.sku, mode: 'insensitive' } },

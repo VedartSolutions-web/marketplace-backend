@@ -1,5 +1,5 @@
 import express from 'express';
-import { prisma, num } from '../db.js';
+import { prisma, num, withTransaction } from '../db.js';
 import { asyncHandler, ApiError } from '../lib/http.js';
 import { requireAuth, requireAdmin } from '../lib/auth.js';
 import {
@@ -15,10 +15,12 @@ import { adminDashboard } from '../lib/dashboard.js';
 import { mapProduct } from '../lib/products.js';
 import { pushOrderStatusToShopify } from '../lib/shopifyFulfillment.js';
 import { sendPayoutEmail, sendInBackground } from '../lib/mailer.js';
-import { sendSellerDocument, DOCUMENT_KINDS } from '../lib/documents.js';
+import { sendSellerDocument, deleteSellerDocument, DOCUMENT_KINDS } from '../lib/documents.js';
 import { mapHsn, parseHsn } from '../lib/hsn.js';
 import { mapProductType, parseProductType, parseRate, CURRENT_GST_RATES } from '../lib/productTypes.js';
 import { defaultsForCategory } from '../lib/productTypeDefaults.js';
+import { ensureCatalogDefaults } from '../lib/catalogDefaults.js';
+import { getConnection, deleteProduct, logSync } from '../lib/shopify.js';
 
 const router = express.Router();
 router.use(requireAuth, requireAdmin);
@@ -219,29 +221,14 @@ router.post(
 // match. Existing types with the same name are left alone.
 router.post(
   '/product-types/load-defaults',
-  asyncHandler(async (req, res) => {
-    const only = Number(req.body?.category_id);
-    const categories = await prisma.category.findMany(Number.isInteger(only) && only > 0 ? { where: { id: only } } : {});
-    let created = 0;
-    for (const category of categories) {
-      const defaults = defaultsForCategory(category.name);
-      if (!defaults.length) continue;
-      const result = await prisma.productType.createMany({
-        data: defaults.map(([name, hsnCode, gstRate, priceLimit, gstRateAbove, note], i) => ({
-          categoryId: category.id,
-          name,
-          hsnCode,
-          gstRate,
-          priceLimit,
-          gstRateAbove,
-          note,
-          sortOrder: i + 1,
-        })),
-        skipDuplicates: true,
-      });
-      created += result.count;
-    }
-    res.json({ ok: true, created });
+  asyncHandler(async (_req, res) => {
+    const result = await ensureCatalogDefaults({ log: false });
+    res.json({
+      ok: true,
+      created: result.productTypes,
+      hsn_created: result.hsnCodes,
+      categories_without_list: result.categoriesWithoutList,
+    });
   }),
 );
 
@@ -358,6 +345,98 @@ router.get(
     );
 
     res.json({ sellers });
+  }),
+);
+
+/**
+ * Remove a seller.
+ *  - No orders and no payouts: the account is deleted for good (profile,
+ *    products, KYC files), so the email can register again.
+ *  - Otherwise the account is closed instead: deleting it would also delete
+ *    their lines in customers' orders and their payout records. A closed
+ *    seller cannot sign in, their products are archived, order history and
+ *    payouts stay, and an admin can restore the account.
+ * Either way their listings are removed from Shopify first; if that fails
+ * nothing here changes, so no listing stays live without a seller.
+ */
+router.delete(
+  '/sellers/:id',
+  asyncHandler(async (req, res) => {
+    const id = Number(req.params.id);
+    const user = Number.isInteger(id)
+      ? await prisma.user.findUnique({ where: { id }, include: { profile: true } })
+      : null;
+    if (!user || user.role !== 'seller') throw new ApiError(404, 'Seller not found.', 'NOT_FOUND');
+
+    const [orderItems, payouts] = await Promise.all([
+      prisma.orderItem.count({ where: { sellerId: id } }),
+      prisma.payout.count({ where: { sellerId: id } }),
+    ]);
+
+    // 1. Take their listings off Shopify.
+    const listed = await prisma.product.findMany({
+      where: { sellerId: id, shopifyProductId: { not: null } },
+      select: { shopifyProductId: true, title: true },
+      distinct: ['shopifyProductId'],
+    });
+    if (listed.length) {
+      const connection = await getConnection();
+      if (connection) {
+        for (const p of listed) {
+          try {
+            await deleteProduct(connection, p.shopifyProductId);
+          } catch (err) {
+            if (!/not found|does not exist/i.test(err.message)) {
+              throw new ApiError(
+                502,
+                `“${p.title}” could not be removed from Shopify, so the seller was not removed: ${err.message}`,
+                'SHOPIFY_DELETE_FAILED',
+              );
+            }
+          }
+          await prisma.product.updateMany({
+            where: { sellerId: id, shopifyProductId: p.shopifyProductId },
+            data: { shopifyProductId: null, shopifyVariantId: null, shopifyPublishedAt: null },
+          });
+        }
+        await logSync('product_push', { updated: listed.length }, `Removed ${listed.length} listing(s) of seller ${user.email} from Shopify.`);
+      }
+    }
+
+    // 2a. Never sold anything: delete the account.
+    if (!orderItems && !payouts) {
+      const files = [user.profile?.panDocPath, user.profile?.gstDocPath].filter(Boolean);
+      await prisma.user.delete({ where: { id } }); // cascades: profile, products, OTPs, own HSN codes
+      await Promise.all(files.map((f) => deleteSellerDocument(f).catch(() => {})));
+      return res.json({ ok: true, result: 'deleted' });
+    }
+
+    // 2b. Has orders: close the account and keep the history.
+    await withTransaction(async (tx) => {
+      await tx.product.updateMany({ where: { sellerId: id }, data: { status: 'archived' } });
+      await tx.sellerProfile.upsert({
+        where: { userId: id },
+        create: { userId: id, status: 'removed' },
+        update: { status: 'removed' },
+      });
+    });
+    res.json({ ok: true, result: 'closed', order_lines: orderItems, payouts });
+  }),
+);
+
+// Re-open a closed seller account. Their products stay archived until they
+// bring them back themselves.
+router.post(
+  '/sellers/:id/restore',
+  asyncHandler(async (req, res) => {
+    const id = Number(req.params.id);
+    const profile = Number.isInteger(id) ? await prisma.sellerProfile.findUnique({ where: { userId: id } }) : null;
+    if (!profile || profile.status !== 'removed') throw new ApiError(404, 'No removed seller with that id.', 'NOT_FOUND');
+    await prisma.sellerProfile.update({
+      where: { userId: id },
+      data: { status: profile.completedAt ? 'complete' : 'pending' },
+    });
+    res.json({ ok: true });
   }),
 );
 

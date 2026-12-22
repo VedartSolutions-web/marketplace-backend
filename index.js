@@ -15,6 +15,7 @@ import sellerOrderRoutes from './routes/sellerOrders.js';
 import adminRoutes from './routes/admin.js';
 import integrationRoutes from './routes/integrations.js';
 import trackRoutes from './routes/track.js';
+import { ensureCatalogDefaults } from './lib/catalogDefaults.js';
 import { adminShopifyRouter, webhookRouter } from './routes/shopify.js';
 import { errorHandler, notFoundHandler } from './lib/http.js';
 import { normaliseShopDomain } from './lib/shopify.js';
@@ -176,6 +177,7 @@ if (process.env.NODE_ENV === 'production') {
 
 const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`[api] Mechitrakar marketplace API listening on http://0.0.0.0:${PORT}`);
+  ensureCatalogDefaults().catch((err) => console.error('[catalog] could not load starter lists:', err.message));
   startShopifyPoller();
 });
 
