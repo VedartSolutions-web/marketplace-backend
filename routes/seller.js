@@ -1,7 +1,7 @@
 import express from 'express';
 import { prisma, num, round2 } from '../db.js';
 import { asyncHandler, ApiError } from '../lib/http.js';
-import { requireAuth } from '../lib/auth.js';
+import { requireAuth, requireCompleteProfile } from '../lib/auth.js';
 import { validators, str } from '../lib/validate.js';
 import { loadSettings } from '../lib/orders.js';
 import { OPEN_STATUSES } from '../lib/orderStatus.js';
@@ -21,6 +21,7 @@ import {
 } from '../lib/couriers.js';
 import { encryptSecret, decryptSecret } from '../lib/secrets.js';
 import { GST_RATES, CURRENT_GST_RATES } from '../lib/productTypes.js';
+import { slugify } from '../lib/products.js';
 
 const router = express.Router();
 router.use(requireAuth);
@@ -634,6 +635,36 @@ categoriesRouter.get(
         gst_rate: num(category.gstRate),
         sort_order: category.sortOrder,
       })),
+    });
+  }),
+);
+
+// "Other" in the product form's category list: a seller names a category that
+// is not listed. An existing category with the same name is reused; otherwise
+// a new one is created with the standard 18% default GST (the product's own
+// rate comes from its HSN code). Admins see it under Admin → Product types.
+categoriesRouter.post(
+  '/',
+  requireAuth,
+  requireCompleteProfile,
+  asyncHandler(async (req, res) => {
+    const name = String(req.body?.name ?? '').replace(/\s+/g, ' ').trim();
+    if (name.length < 2 || name.length > 60 || !/[A-Za-z\u0900-\u097F]/.test(name)) {
+      throw new ApiError(400, 'Enter a category name of 2 to 60 characters.', 'INVALID_CATEGORY');
+    }
+    const existing = await prisma.category.findFirst({ where: { name: { equals: name, mode: 'insensitive' } } });
+    const row =
+      existing ||
+      (await (async () => {
+        const base = slugify(name) || 'category';
+        let slug = base;
+        for (let i = 2; await prisma.category.findUnique({ where: { slug } }); i += 1) slug = `${base}-${i}`;
+        const last = await prisma.category.findFirst({ orderBy: { sortOrder: 'desc' }, select: { sortOrder: true } });
+        return prisma.category.create({ data: { name, slug, gstRate: 18, sortOrder: (last?.sortOrder ?? 0) + 1 } });
+      })());
+    res.status(existing ? 200 : 201).json({
+      created: !existing,
+      category: { id: row.id, name: row.name, slug: row.slug, gst_rate: num(row.gstRate), sort_order: row.sortOrder },
     });
   }),
 );

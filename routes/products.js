@@ -15,9 +15,10 @@ import {
   normalizeOptionValues,
   normalizeMetafields,
 } from '../lib/products.js';
-import { saveUploadedImage } from '../lib/uploads.js';
+import { saveUploadedImage, saveUploadedVideo, ownVideoPath } from '../lib/uploads.js';
 import { GST_RATES, CURRENT_GST_RATES, findUsableType, rateFor } from '../lib/productTypes.js';
 import { findUsableHsn } from '../lib/hsn.js';
+import { loadSettings } from '../lib/orders.js';
 import {
   getConnection,
   pushProduct,
@@ -39,7 +40,15 @@ router.get(
   asyncHandler(async (req, res) => {
     const { search = '', status = 'all' } = req.query;
     const where = { sellerId: req.user.id };
-    if (status && status !== 'all') where.status = status;
+    if (status === 'in_review') {
+      where.rejectedAt = null;
+      where.shopifyPublishedAt = null;
+      where.status = { not: 'archived' };
+    } else if (status === 'rejected') {
+      where.rejectedAt = { not: null };
+    } else if (status && status !== 'all') {
+      where.status = status;
+    }
     if (search) {
       where.OR = [
         { title: { contains: String(search), mode: 'insensitive' } },
@@ -66,6 +75,16 @@ router.post(
   }),
 );
 
+// Product video upload (MP4, MOV or WebM, max 5 MB), sent as base64 like images.
+router.post(
+  '/video',
+  requireCompleteProfile,
+  asyncHandler(async (req, res) => {
+    const saved = await saveUploadedVideo({ data: req.body?.data });
+    res.status(201).json({ video: saved });
+  }),
+);
+
 // Metafield definitions that already exist in Shopify, so sellers can pick a
 // real namespace/key instead of guessing. Cached briefly; ?refresh=1 reloads.
 let definitionCache = { at: 0, definitions: [] };
@@ -80,7 +99,7 @@ router.get(
         definitionCache = { at: Date.now(), definitions: await fetchMetafieldDefinitions(connection) };
       } catch (err) {
         if (!definitionCache.definitions.length) {
-          return res.json({ configured: true, definitions: [], error: `Could not load Shopify metafields: ${err.message}` });
+          return res.json({ configured: true, definitions: [], error: `Could not load Marketplace metafields: ${err.message}` });
         }
       }
     }
@@ -98,7 +117,21 @@ router.get(
       seen.add(p.shopifyProductId);
       productOptions.push({ value: p.shopifyProductId, label: p.title });
     }
-    res.json({ configured: true, definitions: definitionCache.definitions, productOptions });
+    // The admin chooses which metafields appear in this form (null = all).
+    const chosen = connection.formMetafields;
+    const definitions = chosen
+      ? definitionCache.definitions.filter((d) => chosen.includes(`${d.namespace}.${d.key}`))
+      : definitionCache.definitions;
+    res.json({ configured: true, definitions, productOptions, limited: Boolean(chosen) });
+  }),
+);
+
+// What the product form needs to show the seller's earnings per sale.
+router.get(
+  '/fees',
+  asyncHandler(async (_req, res) => {
+    const settings = await loadSettings();
+    res.json({ platform_fee_percent: settings.platform_fee_percent });
   }),
 );
 
@@ -127,6 +160,15 @@ router.get(
 
 // Gallery from the form. Accepts `images` (ordered, first is featured) and
 // keeps the legacy `image_url` working for old clients and CSV imports.
+/** The product video: one of our own uploads, '' / null to remove, undefined = keep. */
+function resolveVideo(body) {
+  if (body.video_url === undefined) return undefined;
+  if (body.video_url === null || body.video_url === '') return null;
+  const path = ownVideoPath(body.video_url);
+  if (!path) throw new ApiError(400, 'Upload the product video with the video uploader.', 'INVALID_VIDEO');
+  return path;
+}
+
 function resolveImages(body) {
   const raw = body.images;
   if (raw !== undefined && raw !== null && !Array.isArray(raw)) {
@@ -272,10 +314,8 @@ function resolveVariants(body) {
         price,
         compareAt,
         stock: validators.int(raw.stock ?? 0, `Stock for ${values.join(' / ')}`, { min: 0, max: 1000000 }),
-        weight:
-          raw.weight_grams === '' || raw.weight_grams === null || raw.weight_grams === undefined
-            ? null
-            : validators.int(raw.weight_grams, `Weight for ${values.join(' / ')}`, { min: 1, max: 100000 }),
+        // Weight is required: couriers price shipping by it.
+        weight: validators.int(raw.weight_grams, `Weight for ${values.join(' / ')}`, { min: 1, max: 100000 }),
       };
     }),
   };
@@ -318,6 +358,7 @@ const shared = (body, category, gstRate, images, metafields, hsn = null, type = 
   tags: str(body.tags, 500),
   gstRate,
   images,
+  videoUrl: resolveVideo(body),
   metafields,
 });
 
@@ -326,13 +367,13 @@ async function pushGroupSafely(product, label) {
     const connection = await getConnection();
     if (!connection) return null;
     const result = await pushProduct(product, connection, { publish: false });
-    await logSync('product_push', { updated: 1 }, `${label} “${product.title}” on Shopify (publication unchanged).`);
+    await logSync('product_push', { updated: 1 }, `${label} “${product.title}” on Marketplace (publication unchanged).`);
     return { ok: true, ...result };
   } catch (err) {
     await logSync(
       'product_push',
       { errors: [{ message: err.message }] },
-      `Shopify ${label.toLowerCase()} failed for “${product.title}”: ${err.message}`,
+      `Marketplace ${label.toLowerCase()} failed for “${product.title}”: ${err.message}`,
     );
     return { ok: false, error: err.message };
   }
@@ -405,10 +446,7 @@ router.post(
         ? null
         : validators.money(body.compare_at_price, 'Compare at price');
     const stock = validators.int(body.stock ?? 0, 'Stock', { min: 0, max: 1000000 });
-    const weight =
-      body.weight_grams === '' || body.weight_grams === null || body.weight_grams === undefined
-        ? null
-        : validators.int(body.weight_grams, 'Weight', { min: 1, max: 100000 });
+    const weight = validators.int(body.weight_grams, 'Weight', { min: 1, max: 100000 });
     const status = body.status
       ? validators.oneOf(body.status, ['active', 'draft', 'archived'], 'Status')
       : 'active';
@@ -433,6 +471,7 @@ router.post(
         ...taxFields(taxFor(price)),
         imageUrl: str(body.image_url, 500),
         images,
+        videoUrl: resolveVideo(body) ?? null,
         status,
       }),
       include: { category: { select: { name: true } } },
@@ -450,7 +489,7 @@ router.post(
         await logSync(
           'product_push',
           { created: 1 },
-          `Created “${product.title}” in Shopify, unpublished — waiting for an admin to publish it.`,
+          `Created “${product.title}” in Marketplace, unpublished — waiting for an admin to publish it.`,
         );
       }
     } catch (err) {
@@ -459,7 +498,7 @@ router.post(
       await logSync(
         'product_push',
         { errors: [{ message: err.message }] },
-        `Shopify create failed for “${product.title}”: ${err.message}`,
+        `Marketplace create failed for “${product.title}”: ${err.message}`,
       );
     }
 
@@ -505,7 +544,7 @@ router.put(
       if (onShopify && oldNames.join('|').toLowerCase() !== names.join('|').toLowerCase()) {
         throw new ApiError(
           409,
-          'Option names cannot be changed once the product is on Shopify. Add values to the existing options, or create a new product.',
+          'Option names cannot be changed once the product is on Marketplace. Add values to the existing options, or create a new product.',
           'OPTIONS_LOCKED',
         );
       }
@@ -530,7 +569,7 @@ router.put(
             if (ids.length && variants.length) await deleteVariants(connection, shopifyProductId, ids);
           }
         } catch (err) {
-          throw new ApiError(502, `A removed variant could not be deleted from Shopify, so nothing was changed: ${err.message}`, 'SHOPIFY_DELETE_FAILED');
+          throw new ApiError(502, `A removed variant could not be deleted from Marketplace, so nothing was changed: ${err.message}`, 'SHOPIFY_DELETE_FAILED');
         }
       }
       if (removed.length) await prisma.product.deleteMany({ where: { id: { in: removed.map((p) => p.id) } } });
@@ -554,7 +593,8 @@ router.put(
         });
         if (v.id) {
           const { sellerId: _s, shopifyProductId: _p, shopifyVariantId: _v, ...updateData } = data;
-          saved.push(await prisma.product.update({ where: { id: v.id }, data: updateData }));
+          // Saving again sends a rejected listing back to review.
+          saved.push(await prisma.product.update({ where: { id: v.id }, data: { ...updateData, rejectedAt: null, rejectionReason: null } }));
         } else {
           saved.push(await prisma.product.create({ data }));
         }
@@ -601,14 +641,15 @@ router.put(
             ? null
             : validators.money(merged.compare_at_price, 'Compare at price'),
         stock: validators.int(merged.stock ?? 0, 'Stock', { min: 0, max: 1000000 }),
-        weightGrams:
-          merged.weight_grams === null || merged.weight_grams === ''
-            ? null
-            : validators.int(merged.weight_grams, 'Weight', { min: 1, max: 100000 }),
+        weightGrams: validators.int(merged.weight_grams, 'Weight', { min: 1, max: 100000 }),
         ...taxFields(taxFor(price)),
         imageUrl: images[0] || null,
         images,
+        ...(body.video_url !== undefined ? { videoUrl: resolveVideo(body) } : {}),
         status: validators.oneOf(merged.status || 'active', ['active', 'draft', 'archived'], 'Status'),
+        // Saving again sends a rejected listing back to review.
+        rejectedAt: null,
+        rejectionReason: null,
       },
       include: { category: { select: { name: true } } },
     });
@@ -626,7 +667,7 @@ router.put(
           await logSync(
             'product_push',
             { updated: 1 },
-            `Updated “${product.title}” on Shopify (publication unchanged).`,
+            `Updated “${product.title}” on Marketplace (publication unchanged).`,
           );
         }
       } catch (err) {
@@ -634,7 +675,7 @@ router.put(
         await logSync(
           'product_push',
           { errors: [{ message: err.message }] },
-          `Shopify update failed for “${product.title}”: ${err.message}`,
+          `Marketplace update failed for “${product.title}”: ${err.message}`,
         );
       }
     }
@@ -671,24 +712,24 @@ router.delete(
         try {
           const result = await deleteVariants(connection, product.shopifyProductId, [product.shopifyVariantId]);
           shopify = { ok: true, variant_only: true, ...result };
-          await logSync('product_push', { updated: 1 }, `Removed variant ${product.sku} of “${product.title}” from Shopify.`);
+          await logSync('product_push', { updated: 1 }, `Removed variant ${product.sku} of “${product.title}” from Marketplace.`);
         } catch (err) {
-          throw new ApiError(502, `This variant could not be removed from Shopify, so it was kept here: ${err.message}`, 'SHOPIFY_DELETE_FAILED');
+          throw new ApiError(502, `This variant could not be removed from Marketplace, so it was kept here: ${err.message}`, 'SHOPIFY_DELETE_FAILED');
         }
       } else if (connection) {
         try {
           const result = await deleteProduct(connection, product.shopifyProductId);
           shopify = { ok: true, ...result };
-          await logSync('product_push', { updated: 1 }, `Deleted “${product.title}” from Shopify.`);
+          await logSync('product_push', { updated: 1 }, `Deleted “${product.title}” from Marketplace.`);
         } catch (err) {
           await logSync(
             'product_push',
             { errors: [{ message: err.message }] },
-            `Shopify delete failed for “${product.title}”: ${err.message}`,
+            `Marketplace delete failed for “${product.title}”: ${err.message}`,
           );
           throw new ApiError(
             502,
-            `This product could not be removed from Shopify, so it was kept here: ${err.message}`,
+            `This product could not be removed from Marketplace, so it was kept here: ${err.message}`,
             'SHOPIFY_DELETE_FAILED',
           );
         }
@@ -809,6 +850,12 @@ router.post(
         }
         skipped += 1;
         errors.push({ row: row.line, message: `${label}: SKU ${row.sku} already exists and was skipped.` });
+        continue;
+      }
+
+      if (!(Number(row.grams) > 0)) {
+        skipped += 1;
+        errors.push({ row: row.line, message: `${label}: weight is missing. Fill the "Variant Grams" column (weight in grams).` });
         continue;
       }
 

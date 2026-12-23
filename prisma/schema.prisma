@@ -206,6 +206,8 @@ model Product {
   imageUrl       String?  @map("image_url")
   // Ordered gallery: first entry is the featured image, the rest are extras.
   images         String[] @default([])
+  // One product video (our upload, max 5 MB), same on every variant row.
+  videoUrl       String?  @map("video_url")
   // Variants: rows of one seller sharing a `handle` are the variants of one
   // product. optionNames (e.g. ["Size","Color"]) is the same on every row;
   // optionValues (e.g. ["S","Blue"]) is this row's value for each option.
@@ -228,6 +230,11 @@ model Product {
   /// When the listing went live on a Shopify sales channel. Null while the
   /// product only exists in the store admin (sellers create unpublished rows).
   shopifyPublishedAt DateTime? @map("shopify_published_at")
+  /// Set when an admin rejects the listing; cleared when the seller saves it again or an admin publishes it.
+  rejectedAt      DateTime? @map("rejected_at")
+  rejectionReason String?   @map("rejection_reason")
+  /// The video URL last sent to Shopify, so it is uploaded only once.
+  shopifyVideoSource String?   @map("shopify_video_source")
 
   seller    User         @relation(fields: [sellerId], references: [id], onDelete: Cascade)
   category  Category?    @relation(fields: [categoryId], references: [id], onDelete: SetNull)
@@ -266,6 +273,9 @@ model ShopifyConnection {
   publishSellerProducts Boolean @default(false) @map("publish_seller_products")
   /// Publication (sales channel) name, e.g. "Online Store".
   salesChannel String? @map("sales_channel")
+  /// Metafields shown in the seller product form, as "namespace.key".
+  /// Null = show every metafield definition; [] = show none.
+  formMetafields Json? @map("form_metafields")
 
   lastSyncedAt DateTime? @map("last_synced_at")
   lastError    String?   @map("last_error")

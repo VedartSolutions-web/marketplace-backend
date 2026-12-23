@@ -12,6 +12,7 @@ import {
   touchShopifySettings,
   testConnection,
   listPublications,
+  fetchMetafieldDefinitions,
   importProducts,
   importOrders,
   importOrder,
@@ -59,6 +60,32 @@ adminShopifyRouter.get(
   }),
 );
 
+// Every product metafield definition in the store, for the admin to choose
+// which ones sellers fill in.
+adminShopifyRouter.get(
+  '/metafield-definitions',
+  asyncHandler(async (_req, res) => {
+    const connection = await getConnection();
+    if (!connection) return res.json({ configured: false, definitions: [], selected: null });
+    try {
+      const definitions = await fetchMetafieldDefinitions(connection);
+      res.json({
+        configured: true,
+        definitions: definitions.map((d) => ({
+          key: `${d.namespace}.${d.key}`,
+          name: d.name,
+          type: d.type,
+          description: d.description || null,
+          editable: d.editable,
+        })),
+        selected: connection.formMetafields,
+      });
+    } catch (err) {
+      res.json({ configured: true, definitions: [], selected: connection.formMetafields, error: err.message });
+    }
+  }),
+);
+
 /** Admin-editable options only. Credentials live in backend/.env. */
 adminShopifyRouter.put(
   '/settings',
@@ -97,6 +124,20 @@ adminShopifyRouter.put(
         throw new ApiError(400, 'Sales channel name is too long.', 'INVALID_CHANNEL');
       }
       data.salesChannel = channel || null;
+    }
+
+    // Which metafields sellers see in the product form: a list of
+    // "namespace.key", or null to show every metafield definition.
+    if (body.form_metafields !== undefined) {
+      if (body.form_metafields === null) data.formMetafields = null;
+      else if (Array.isArray(body.form_metafields)) {
+        const keys = [...new Set(body.form_metafields.map((k) => String(k).trim()))].filter((k) =>
+          /^[\w-]{1,64}\.[\w-]{1,64}$/.test(k),
+        );
+        data.formMetafields = keys.slice(0, 200);
+      } else {
+        throw new ApiError(400, 'form_metafields must be a list.', 'INVALID_METAFIELDS');
+      }
     }
 
     if (!Object.keys(data).length) {
@@ -255,7 +296,7 @@ adminShopifyRouter.post(
         errors: results.filter((r) => !r.ok).map((r) => ({ message: r.error })),
       },
       `${updateLinked ? 'Updated' : 'Pushed'} ${pushed} of ${products.length} product(s) ${
-        updateLinked ? 'already on Shopify' : 'to Shopify'
+        updateLinked ? 'already on Marketplace' : 'to Marketplace'
       }${unpublished ? ` (${unpublished} could not be published to a sales channel)` : ''}.`,
     );
     if (pushed) await clearError();
@@ -337,7 +378,7 @@ webhookRouter.post(
     const topic = String(req.headers['x-shopify-topic'] || 'orders/create');
     const shopDomain = String(req.headers['x-shopify-shop-domain'] || connection.shopDomain);
     if (shopDomain && shopDomain !== connection.shopDomain) {
-      throw new ApiError(403, 'This webhook is for a different Shopify store.', 'WRONG_SHOP');
+      throw new ApiError(403, 'This webhook is for a different Marketplace store.', 'WRONG_SHOP');
     }
 
     // Process before answering: if anything fails we reply 5xx and Shopify

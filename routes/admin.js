@@ -14,7 +14,7 @@ import { fetchOrders, fetchOrderById, attachEvents } from '../lib/orderQueries.j
 import { adminDashboard } from '../lib/dashboard.js';
 import { mapProduct } from '../lib/products.js';
 import { pushOrderStatusToShopify } from '../lib/shopifyFulfillment.js';
-import { sendPayoutEmail, sendInBackground } from '../lib/mailer.js';
+import { sendPayoutEmail, sendProductRejectedEmail, sendInBackground } from '../lib/mailer.js';
 import { sendSellerDocument, deleteSellerDocument, DOCUMENT_KINDS } from '../lib/documents.js';
 import { mapHsn, parseHsn } from '../lib/hsn.js';
 import { mapProductType, parseProductType, parseRate, CURRENT_GST_RATES } from '../lib/productTypes.js';
@@ -389,7 +389,7 @@ router.delete(
             if (!/not found|does not exist/i.test(err.message)) {
               throw new ApiError(
                 502,
-                `“${p.title}” could not be removed from Shopify, so the seller was not removed: ${err.message}`,
+                `“${p.title}” could not be removed from Marketplace, so the seller was not removed: ${err.message}`,
                 'SHOPIFY_DELETE_FAILED',
               );
             }
@@ -399,7 +399,7 @@ router.delete(
             data: { shopifyProductId: null, shopifyVariantId: null, shopifyPublishedAt: null },
           });
         }
-        await logSync('product_push', { updated: listed.length }, `Removed ${listed.length} listing(s) of seller ${user.email} from Shopify.`);
+        await logSync('product_push', { updated: listed.length }, `Removed ${listed.length} listing(s) of seller ${user.email} from Marketplace.`);
       }
     }
 
@@ -467,8 +467,12 @@ router.get(
     } else if (shopify === 'waiting') {
       where.shopifyProductId = { not: null };
       where.shopifyPublishedAt = null;
+      where.rejectedAt = null;
     } else if (shopify === 'none') {
       where.shopifyProductId = null;
+      where.rejectedAt = null;
+    } else if (shopify === 'rejected') {
+      where.rejectedAt = { not: null };
     }
 
     const [products, sellers] = await Promise.all([
@@ -505,6 +509,64 @@ router.get(
         name: user.profile?.businessName || user.name,
       })),
     });
+  }),
+);
+
+/**
+ * Reject a listing (all variants of one product) with a reason. The seller
+ * sees the reason in their product list and gets it by email; saving the
+ * product again sends it back to review. Live listings are not rejected here:
+ * unpublish them in Shopify first.
+ */
+router.post(
+  '/products/reject',
+  asyncHandler(async (req, res) => {
+    const ids = [...new Set((Array.isArray(req.body?.product_ids) ? req.body.product_ids : []).map(Number))].filter(
+      (id) => Number.isInteger(id) && id > 0,
+    );
+    if (!ids.length || ids.length > 100) throw new ApiError(400, 'Choose the product to reject.', 'VALIDATION');
+    const reason = String(req.body?.reason ?? '').trim();
+    if (reason.length < 5) throw new ApiError(400, 'Write the reason for rejection (at least 5 characters).', 'VALIDATION');
+    if (reason.length > 1000) throw new ApiError(400, 'Keep the reason under 1000 characters.', 'VALIDATION');
+
+    const products = await prisma.product.findMany({
+      where: { id: { in: ids } },
+      include: { seller: { select: { email: true, name: true } } },
+      orderBy: { id: 'asc' },
+    });
+    if (products.length !== ids.length) throw new ApiError(404, 'Product not found.', 'NOT_FOUND');
+    if (new Set(products.map((p) => p.sellerId)).size > 1) {
+      throw new ApiError(400, 'Reject one seller’s product at a time.', 'VALIDATION');
+    }
+    if (products.some((p) => p.shopifyPublishedAt)) {
+      throw new ApiError(
+        409,
+        'This product is already live on the sales channel. Unpublish it in Marketplace before rejecting it.',
+        'ALREADY_LIVE',
+      );
+    }
+
+    const rejectedAt = new Date();
+    await prisma.product.updateMany({
+      where: { id: { in: ids } },
+      data: { rejectedAt, rejectionReason: reason },
+    });
+
+    const lead = products[0];
+    const title = String(lead.title).split(' - ')[0];
+    if (lead.seller?.email) {
+      sendInBackground(
+        sendProductRejectedEmail({
+          to: lead.seller.email,
+          name: lead.seller.name,
+          title,
+          sku: products.length === 1 ? lead.sku : null,
+          reason,
+        }),
+      );
+    }
+
+    res.json({ rejected: ids.length, rejected_at: rejectedAt, emailed: Boolean(lead.seller?.email) });
   }),
 );
 

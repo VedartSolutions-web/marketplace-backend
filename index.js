@@ -82,7 +82,9 @@ const keepRawBody = (req, _res, buf) => {
 const bigJson = express.json({ limit: '2.5mb', verify: keepRawBody });
 // KYC documents (PDF / photo up to 3 MB) arrive as base64, so they need more room.
 app.use('/api/seller/documents', express.json({ limit: '4.5mb', verify: keepRawBody }));
-app.use('/api/seller/products/image', bigJson);
+// Product images (2 MB) and the product video (5 MB) arrive as base64, a third bigger.
+app.use('/api/seller/products/image', express.json({ limit: '3mb', verify: keepRawBody }));
+app.use('/api/seller/products/video', express.json({ limit: '7.5mb', verify: keepRawBody }));
 app.use('/api/seller/products/bulk', bigJson);
 app.use('/api/shopify/webhooks', bigJson);
 app.use(express.json({ limit: '200kb', verify: keepRawBody }));
