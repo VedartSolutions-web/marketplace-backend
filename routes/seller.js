@@ -22,6 +22,8 @@ import {
 import { encryptSecret, decryptSecret } from '../lib/secrets.js';
 import { GST_RATES, CURRENT_GST_RATES } from '../lib/productTypes.js';
 import { slugify } from '../lib/products.js';
+import { saveUploadedImage } from '../lib/uploads.js';
+import { syncSellerCollectionInBackground } from '../lib/sellerCollection.js';
 
 const router = express.Router();
 router.use(requireAuth);
@@ -210,6 +212,21 @@ router.put(
         : str(body[field], 400);
     }
 
+    // An admin signed in as the seller may not change where the money goes.
+    if (req.user.impersonatedBy) {
+      const bankChanged = ['bank_account_name', 'bank_account_number', 'bank_ifsc', 'bank_upi'].some((field) => {
+        const key = PROFILE_FIELD_MAP[field];
+        return key in updates && String(updates[key] ?? '') !== String(existing[key] ?? '');
+      });
+      if (bankChanged) {
+        throw new ApiError(
+          403,
+          'Bank details can only be changed by the seller from their own login, not from an admin session.',
+          'ADMIN_SESSION',
+        );
+      }
+    }
+
     if ('shipping_mode' in body) {
       updates.shippingMode = validators.oneOf(
         body.shipping_mode,
@@ -363,6 +380,8 @@ router.put(
 
     const result = await profileWithDefaults(userId);
     if (justCompleted) {
+      // Approved: make the seller's collection on mechitrakar.com.
+      syncSellerCollectionInBackground(userId, 'approved');
       sendInBackground(
         sendProfileCompleteEmail({
           to: req.user.email,
@@ -372,6 +391,57 @@ router.put(
       );
     }
     res.json({ ...result, justCompleted, shipping_mode: profile.shippingMode });
+  }),
+);
+
+// ---- Store page (logo + short description) ---------------------------------
+// Shown on the seller's collection on mechitrakar.com; saving refreshes it.
+const refreshCollection = (profile, reason) => {
+  if (profile.status === 'complete') syncSellerCollectionInBackground(profile.userId, reason);
+};
+
+router.post(
+  '/store/logo',
+  asyncHandler(async (req, res) => {
+    if (req.user.role === 'admin') throw new ApiError(400, 'Administrator accounts do not have a store.', 'NOT_SELLER');
+    await getOrCreateProfile(req.user.id);
+    const saved = await saveUploadedImage({ data: req.body?.data, folder: 'logos' });
+    const profile = await prisma.sellerProfile.update({
+      where: { userId: req.user.id },
+      data: { storeLogoPath: saved.path },
+    });
+    refreshCollection(profile, 'logo');
+    res.status(201).json(await profileWithDefaults(req.user.id));
+  }),
+);
+
+router.delete(
+  '/store/logo',
+  asyncHandler(async (req, res) => {
+    const existing = await getOrCreateProfile(req.user.id);
+    if (existing.storeLogoPath) {
+      const profile = await prisma.sellerProfile.update({ where: { userId: req.user.id }, data: { storeLogoPath: null } });
+      refreshCollection(profile, 'logo removed');
+    }
+    res.json(await profileWithDefaults(req.user.id));
+  }),
+);
+
+router.put(
+  '/store',
+  asyncHandler(async (req, res) => {
+    if (req.user.role === 'admin') throw new ApiError(400, 'Administrator accounts do not have a store.', 'NOT_SELLER');
+    const existing = await getOrCreateProfile(req.user.id);
+    const description = String(req.body?.description ?? '').replace(/\r\n/g, '\n').trim();
+    if (description.length > 600) {
+      throw new ApiError(400, 'Keep the store description to 600 characters or less.', 'VALIDATION');
+    }
+    const value = description || null;
+    if (value !== (existing.storeDescription || null)) {
+      const profile = await prisma.sellerProfile.update({ where: { userId: req.user.id }, data: { storeDescription: value } });
+      refreshCollection(profile, 'description');
+    }
+    res.json(await profileWithDefaults(req.user.id));
   }),
 );
 

@@ -24,6 +24,8 @@ model User {
   passwordHash    String    @map("password_hash")
   role            String    @default("seller")
   emailVerifiedAt DateTime? @map("email_verified_at")
+  /// Last time the user used the panel (not counting an admin signed in as them).
+  lastActiveAt    DateTime? @map("last_active_at")
   createdAt       DateTime  @default(now()) @map("created_at")
   updatedAt       DateTime  @default(now()) @updatedAt @map("updated_at")
 
@@ -33,6 +35,8 @@ model User {
   orderItems OrderItem[]
   payouts    Payout[]
   hsnCodes   HsnCode[]
+  packagePresets PackagePreset[]
+  banners        Banner[]
 
   @@map("users")
 }
@@ -174,6 +178,22 @@ model SellerProfile {
   // Product types the seller sells (ids of product_types), shown first when adding products.
   productTypeIds Json @default("[]") @map("product_type_ids")
 
+  // Store page on mechitrakar.com: logo and short description, shown on the
+  // seller's Shopify collection.
+  storeLogoPath    String? @map("store_logo_path")
+  storeDescription String? @map("store_description")
+
+  // The seller's own collection on Shopify, made when the seller is approved.
+  // shopifyVendor is the vendor name the collection matches, kept fixed so
+  // renaming the business does not empty the collection.
+  shopifyCollectionId       String?   @map("shopify_collection_id")
+  shopifyCollectionHandle   String?   @map("shopify_collection_handle")
+  shopifyVendor             String?   @map("shopify_vendor")
+  shopifyCollectionSyncedAt DateTime? @map("shopify_collection_synced_at")
+  shopifyCollectionError    String?   @map("shopify_collection_error")
+  // Images already uploaded to Shopify Files: { "<local path>": "gid://shopify/MediaImage/…" }
+  shopifyFiles Json @default("{}") @map("shopify_files")
+
   packingKitRequested   Boolean   @default(false) @map("packing_kit_requested")
   packingKitRequestedAt DateTime? @map("packing_kit_requested_at")
   completedAt           DateTime? @map("completed_at")
@@ -201,6 +221,10 @@ model Product {
   compareAtPrice Decimal? @map("compare_at_price") @db.Decimal(12, 2)
   stock          Int      @default(0)
   weightGrams    Int?     @map("weight_grams")
+  /// Packed box size in cm (all variants of a product share it).
+  lengthCm       Decimal? @map("length_cm") @db.Decimal(8, 1)
+  widthCm        Decimal? @map("width_cm") @db.Decimal(8, 1)
+  heightCm       Decimal? @map("height_cm") @db.Decimal(8, 1)
   gstRate        Decimal  @default(18) @map("gst_rate") @db.Decimal(5, 2)
   // The featured image buyers see in lists; always images[0] when images exist.
   imageUrl       String?  @map("image_url")
@@ -254,6 +278,8 @@ model PlatformSetting {
   platformFeePercent     Decimal  @default(5) @map("platform_fee_percent") @db.Decimal(5, 2)
   mechitrakarShippingFee Decimal  @default(79) @map("mechitrakar_shipping_fee") @db.Decimal(10, 2)
   freeShippingThreshold  Decimal  @default(999) @map("free_shipping_threshold") @db.Decimal(10, 2)
+  /// Days after delivery a customer can return; payouts are released this many days + 2 working days after delivery.
+  returnPeriodDays       Int      @default(7) @map("return_period_days")
   updatedAt              DateTime @default(now()) @updatedAt @map("updated_at")
 
   @@map("platform_settings")
@@ -320,6 +346,9 @@ model Order {
   total            Decimal  @default(0) @db.Decimal(12, 2)
   sellerNetTotal   Decimal  @default(0) @map("seller_net_total") @db.Decimal(12, 2)
   placedAt         DateTime @default(now()) @map("placed_at")
+  /// The customer record this order belongs to (matched by email, else phone).
+  customerId       Int?     @map("customer_id")
+  customer         Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
   updatedAt        DateTime @default(now()) @updatedAt @map("updated_at")
 
   items   OrderItem[]
@@ -330,6 +359,7 @@ model Order {
   // concurrent webhooks idempotent. Rows with a NULL externalId are unaffected.
   @@unique([source, externalId])
   @@index([placedAt(sort: Desc)])
+  @@index([customerId])
   @@index([status])
   @@index([source])
   @@map("orders")
@@ -396,4 +426,92 @@ model Payout {
 
   @@index([sellerId, status])
   @@map("payouts")
+}
+/// A seller's saved package size and weight, picked in the product form.
+model PackagePreset {
+  id          Int      @id @default(autoincrement())
+  sellerId    Int      @map("seller_id")
+  name        String
+  lengthCm    Decimal  @map("length_cm") @db.Decimal(8, 1)
+  widthCm     Decimal  @map("width_cm") @db.Decimal(8, 1)
+  heightCm    Decimal  @map("height_cm") @db.Decimal(8, 1)
+  weightGrams Int?     @map("weight_grams")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  seller User @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+
+  @@unique([sellerId, name])
+  @@map("package_presets")
+}
+
+/// A buyer, built from their orders (one per email, or per phone when there
+/// is no email). Admins can edit the details; orders keep their own copy of
+/// the address they were shipped to.
+model Customer {
+  id                    Int      @id @default(autoincrement())
+  /// Lower-case email, or "phone:<last 10 digits>" when there is no email.
+  key                   String   @unique
+  name                  String
+  email                 String?
+  phone                 String?
+  companyName           String?  @map("company_name")
+  taxNumber             String?  @map("tax_number")
+  tags                  String[] @default([])
+  shippingAddress       Json     @default("{}") @map("shipping_address")
+  billingAddress        Json     @default("{}") @map("billing_address")
+  billingSameAsShipping Boolean  @default(true) @map("billing_same_as_shipping")
+  notes                 String?
+  createdAt             DateTime @default(now()) @map("created_at")
+  updatedAt             DateTime @default(now()) @updatedAt @map("updated_at")
+
+  orders Order[]
+
+  @@index([name])
+  @@map("customers")
+}
+
+/// A seller's banner for mechitrakar.com: on their store (vendor) page or on a
+/// collection page. Shown only after an admin approves it; editing sends it
+/// back for review.
+model Banner {
+  id               Int       @id @default(autoincrement())
+  sellerId         Int       @map("seller_id")
+  title            String
+  subtitle         String?
+  imagePath        String    @map("image_path")
+  mobileImagePath  String?   @map("mobile_image_path")
+  linkUrl          String?   @map("link_url")
+  /// "store" (the seller's vendor page) or "collection"
+  placement        String    @default("store")
+  collectionHandle String?   @map("collection_handle")
+  collectionTitle  String?   @map("collection_title")
+  /// pending | approved | rejected
+  status           String    @default("pending")
+  rejectionReason  String?   @map("rejection_reason")
+  startsAt         DateTime? @map("starts_at")
+  endsAt           DateTime? @map("ends_at")
+  sortOrder        Int       @default(0) @map("sort_order")
+  reviewedAt       DateTime? @map("reviewed_at")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  seller User @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+
+  @@index([status, placement])
+  @@index([sellerId])
+  @@map("banners")
+}
+
+/// Saved translations of panel text, so each phrase is translated only once.
+model UiTranslation {
+  id         Int      @id @default(autoincrement())
+  lang       String
+  /// sha1 of the English text
+  sourceHash String   @map("source_hash")
+  source     String
+  text       String
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@unique([lang, sourceHash])
+  @@map("ui_translations")
 }

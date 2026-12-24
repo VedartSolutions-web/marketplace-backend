@@ -1,0 +1,2 @@
+-- Return period used for payout release (return period + 2 working days after delivery). Safe to run again.
+ALTER TABLE "platform_settings" ADD COLUMN IF NOT EXISTS "return_period_days" INTEGER NOT NULL DEFAULT 7;

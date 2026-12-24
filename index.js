@@ -13,6 +13,9 @@ import productTypeRoutes from './routes/productTypes.js';
 import productRoutes from './routes/products.js';
 import sellerOrderRoutes from './routes/sellerOrders.js';
 import adminRoutes from './routes/admin.js';
+import customerRoutes from './routes/customers.js';
+import i18nRoutes from './routes/i18n.js';
+import { sellerBanners, adminBanners, publicBanners } from './routes/banners.js';
 import integrationRoutes from './routes/integrations.js';
 import trackRoutes from './routes/track.js';
 import { ensureCatalogDefaults } from './lib/catalogDefaults.js';
@@ -85,6 +88,9 @@ app.use('/api/seller/documents', express.json({ limit: '4.5mb', verify: keepRawB
 // Product images (2 MB) and the product video (5 MB) arrive as base64, a third bigger.
 app.use('/api/seller/products/image', express.json({ limit: '3mb', verify: keepRawBody }));
 app.use('/api/seller/products/video', express.json({ limit: '7.5mb', verify: keepRawBody }));
+// Banner images (2 MB) arrive as base64 too.
+app.use('/api/seller/banners/image', express.json({ limit: '3mb', verify: keepRawBody }));
+app.use('/api/seller/store/logo', express.json({ limit: '3mb', verify: keepRawBody }));
 app.use('/api/seller/products/bulk', bigJson);
 app.use('/api/shopify/webhooks', bigJson);
 app.use(express.json({ limit: '200kb', verify: keepRawBody }));
@@ -148,18 +154,24 @@ app.get('/api/health', async (_req, res) => {
 });
 
 app.use('/api/auth', authRoutes);
+app.use('/api/i18n', i18nRoutes);
 app.use('/api/categories', categoriesRouter);
 app.use('/api/hsn', hsnRoutes);
 app.use('/api/product-types', productTypeRoutes);
 app.use('/api/seller/products', productRoutes);
 app.use('/api/seller/orders', sellerOrderRoutes);
+app.use('/api/seller/banners', sellerBanners);
 app.use('/api/seller', sellerRoutes);
 app.use('/api/admin/shopify', adminShopifyRouter);
+app.use('/api/admin/customers', customerRoutes);
+app.use('/api/admin/banners', adminBanners);
 app.use('/api/admin', adminRoutes);
 // Public webhooks first: they authenticate with Shopify's HMAC, not a session.
 app.use('/api/shopify/webhooks', webhookRouter);
 app.use('/api/integrations', integrationRoutes);
 app.use('/api/track', trackRoutes);
+// Read by mechitrakar.com to show approved seller banners.
+app.use('/api/public/banners', publicBanners);
 
 app.use('/api', notFoundHandler);
 

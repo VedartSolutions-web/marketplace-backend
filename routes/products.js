@@ -14,6 +14,7 @@ import {
   normalizeOptionNames,
   normalizeOptionValues,
   normalizeMetafields,
+  parseDimensions,
 } from '../lib/products.js';
 import { saveUploadedImage, saveUploadedVideo, ownVideoPath } from '../lib/uploads.js';
 import { GST_RATES, CURRENT_GST_RATES, findUsableType, rateFor } from '../lib/productTypes.js';
@@ -126,12 +127,82 @@ router.get(
   }),
 );
 
+// --- Saved package sizes ("Saved dimensions" in the product form) -----------
+const mapPreset = (p) => ({
+  id: p.id,
+  name: p.name,
+  length_cm: num(p.lengthCm),
+  width_cm: num(p.widthCm),
+  height_cm: num(p.heightCm),
+  weight_grams: p.weightGrams ?? null,
+});
+
+router.get(
+  '/package-presets',
+  asyncHandler(async (req, res) => {
+    const presets = await prisma.packagePreset.findMany({
+      where: { sellerId: req.user.id },
+      orderBy: { name: 'asc' },
+      take: 100,
+    });
+    res.json({ presets: presets.map(mapPreset) });
+  }),
+);
+
+router.post(
+  '/package-presets',
+  asyncHandler(async (req, res) => {
+    const body = req.body || {};
+    const name = str(body.name, 60);
+    if (!name || name.length < 2) throw new ApiError(400, 'Give these dimensions a name (2–60 characters).', 'VALIDATION');
+    const dims = parseDimensions(body);
+    if (!dims.lengthCm || !dims.widthCm || !dims.heightCm) {
+      throw new ApiError(400, 'Enter the length, width and height before saving.', 'VALIDATION');
+    }
+    const weightGrams =
+      body.weight_grams === undefined || body.weight_grams === null || body.weight_grams === ''
+        ? null
+        : validators.int(body.weight_grams, 'Weight', { min: 1, max: 100000 });
+    const count = await prisma.packagePreset.count({ where: { sellerId: req.user.id } });
+    const existing = await prisma.packagePreset.findUnique({
+      where: { sellerId_name: { sellerId: req.user.id, name } },
+    });
+    if (!existing && count >= 100) throw new ApiError(400, 'You can save up to 100 sets of dimensions.', 'LIMIT');
+    // Saving under an existing name updates it.
+    const preset = await prisma.packagePreset.upsert({
+      where: { sellerId_name: { sellerId: req.user.id, name } },
+      update: { ...dims, weightGrams },
+      create: { sellerId: req.user.id, name, ...dims, weightGrams },
+    });
+    res.status(existing ? 200 : 201).json({ preset: mapPreset(preset), updated: Boolean(existing) });
+  }),
+);
+
+router.delete(
+  '/package-presets/:presetId',
+  asyncHandler(async (req, res) => {
+    const id = Number(req.params.presetId);
+    const result = Number.isInteger(id)
+      ? await prisma.packagePreset.deleteMany({ where: { id, sellerId: req.user.id } })
+      : { count: 0 };
+    if (!result.count) throw new ApiError(404, 'Saved dimensions not found.', 'NOT_FOUND');
+    res.json({ deleted: true });
+  }),
+);
+
 // What the product form needs to show the seller's earnings per sale.
 router.get(
   '/fees',
-  asyncHandler(async (_req, res) => {
-    const settings = await loadSettings();
-    res.json({ platform_fee_percent: settings.platform_fee_percent });
+  asyncHandler(async (req, res) => {
+    const [settings, profile] = await Promise.all([
+      loadSettings(),
+      prisma.sellerProfile.findUnique({ where: { userId: req.user.id }, select: { gstin: true } }),
+    ]);
+    res.json({
+      platform_fee_percent: settings.platform_fee_percent,
+      // Only sellers with a GSTIN get the GST in their payout.
+      gst_registered: Boolean(String(profile?.gstin || '').trim()),
+    });
   }),
 );
 
@@ -345,6 +416,20 @@ async function skuTaken(sellerId, skus, ignoreIds = []) {
   if (clash) throw new ApiError(409, `SKU ${clash.sku} is already used by another product.`, 'DUPLICATE_SKU');
 }
 
+/**
+ * Every product is sold under the seller's business name (the brand/vendor on
+ * mechitrakar.com), which is also what fills the seller's own collection.
+ * The name saved on their collection wins, so a renamed business keeps its
+ * collection full.
+ */
+async function sellerVendor(sellerId) {
+  const profile = await prisma.sellerProfile.findUnique({
+    where: { userId: sellerId },
+    select: { shopifyVendor: true, businessName: true },
+  });
+  return str(profile?.shopifyVendor || profile?.businessName, 120);
+}
+
 const shared = (body, category, gstRate, images, metafields, hsn = null, type = null) => ({
   hsnCode: hsn?.code,
   hsnDescription: hsn?.description,
@@ -360,6 +445,8 @@ const shared = (body, category, gstRate, images, metafields, hsn = null, type = 
   images,
   videoUrl: resolveVideo(body),
   metafields,
+  // Every variant of a product ships in the same box size.
+  ...parseDimensions(body),
 });
 
 async function pushGroupSafely(product, label) {
@@ -397,7 +484,7 @@ router.post(
         : 'active';
       await skuTaken(req.user.id, variants.map((v) => v.sku));
       const handle = await uniqueHandle(req.user.id, str(body.handle, 200) || body.title);
-      const base = shared(body, category, gstRate, images, metafields, hsn, type);
+      const base = { ...shared(body, category, gstRate, images, metafields, hsn, type), vendor: await sellerVendor(req.user.id) };
 
       const created = [];
       for (const v of variants) {
@@ -460,7 +547,7 @@ router.post(
         description: str(body.description, 5000),
         handle: await uniqueHandle(req.user.id, str(body.handle, 200) || title),
         metafields: normalizeMetafields(body.metafields),
-        vendor: str(body.vendor, 120),
+        vendor: await sellerVendor(req.user.id),
         productType: str(body.product_type, 120) || type?.name || null,
         tags: str(body.tags, 500),
         sku,
@@ -468,6 +555,7 @@ router.post(
         compareAtPrice: compareAt,
         stock,
         weightGrams: weight,
+        ...parseDimensions(body),
         ...taxFields(taxFor(price)),
         imageUrl: str(body.image_url, 500),
         images,
@@ -556,7 +644,7 @@ router.put(
 
       const keepIds = new Set(variants.filter((v) => v.id).map((v) => v.id));
       const removed = group.filter((p) => !keepIds.has(p.id));
-      const base = shared(merged, category, gstRate, images, metafields, hsn, type);
+      const base = { ...shared(merged, category, gstRate, images, metafields, hsn, type), vendor: await sellerVendor(req.user.id) };
 
       // Variants taken off the product are removed from Shopify first.
       const shopifyProductId = group.find((p) => p.shopifyProductId)?.shopifyProductId;
@@ -631,7 +719,7 @@ router.put(
         description: str(merged.description, 5000),
         handle: str(merged.handle, 200) || slugify(merged.title),
         metafields: body.metafields !== undefined ? normalizeMetafields(body.metafields) : undefined,
-        vendor: str(merged.vendor, 120),
+        vendor: await sellerVendor(req.user.id),
         productType: str(merged.product_type, 120) || type?.name || null,
         tags: str(merged.tags, 500),
         sku: str(merged.sku, 80),
@@ -642,6 +730,7 @@ router.put(
             : validators.money(merged.compare_at_price, 'Compare at price'),
         stock: validators.int(merged.stock ?? 0, 'Stock', { min: 0, max: 1000000 }),
         weightGrams: validators.int(merged.weight_grams, 'Weight', { min: 1, max: 100000 }),
+        ...parseDimensions(body),
         ...taxFields(taxFor(price)),
         imageUrl: images[0] || null,
         images,
@@ -866,7 +955,7 @@ router.post(
           title: row.title,
           description: row.description || null,
           handle: row.handle,
-          vendor: row.vendor || null,
+          vendor: await sellerVendor(req.user.id),
           productType: row.product_type || null,
           tags: row.tags || null,
           sku: row.sku,

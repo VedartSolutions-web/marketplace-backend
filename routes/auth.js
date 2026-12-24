@@ -10,6 +10,8 @@ import {
   hashOtp,
   verifyToken,
   ACCOUNT_REMOVED_MESSAGE,
+  impersonatingAdmin,
+  touchLastActive,
 } from '../lib/auth.js';
 import { validators, str, requireFields } from '../lib/validate.js';
 import { sendOtpEmail, isMailConfigured, sendWelcomeEmail, sendInBackground } from '../lib/mailer.js';
@@ -53,7 +55,7 @@ async function deliverOtp(user, code) {
 }
 
 function publicUser(user) {
-  return { id: user.id, name: user.name, email: user.email, role: user.role };
+  return { id: user.id, name: user.name, email: user.email, role: user.role, created_at: user.createdAt || null };
 }
 
 async function sessionPayload(user) {
@@ -262,6 +264,7 @@ router.post(
       });
     }
 
+    touchLastActive(user);
     res.json(await sessionPayload(user));
   }),
 );
@@ -286,6 +289,10 @@ router.get(
     }
     const data = await sessionPayload(user);
     delete data.token;
+    // An admin signed in as this seller: the panel shows "Back to admin".
+    const admin = await impersonatingAdmin(payload);
+    if (admin) data.impersonated_by = { id: admin.id, name: admin.name, email: admin.email };
+    else touchLastActive(user);
     res.json(data);
   }),
 );

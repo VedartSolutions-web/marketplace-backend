@@ -1,7 +1,7 @@
 import express from 'express';
-import { prisma, num, withTransaction } from '../db.js';
+import { prisma, num, round2, withTransaction } from '../db.js';
 import { asyncHandler, ApiError } from '../lib/http.js';
-import { requireAuth, requireAdmin } from '../lib/auth.js';
+import { requireAuth, requireAdmin, signImpersonationToken, IMPERSONATION_TTL } from '../lib/auth.js';
 import {
   ORDER_STATUSES,
   PAYMENT_STATUSES,
@@ -9,9 +9,12 @@ import {
   updatePaymentStatus,
   parseTracking,
   saveTracking,
+  loadSettings,
+  payoutReleaseDate,
+  DEFAULT_RETURN_DAYS,
 } from '../lib/orders.js';
 import { fetchOrders, fetchOrderById, attachEvents } from '../lib/orderQueries.js';
-import { adminDashboard } from '../lib/dashboard.js';
+import { adminDashboard, adminAnalytics } from '../lib/dashboard.js';
 import { mapProduct } from '../lib/products.js';
 import { pushOrderStatusToShopify } from '../lib/shopifyFulfillment.js';
 import { sendPayoutEmail, sendProductRejectedEmail, sendInBackground } from '../lib/mailer.js';
@@ -20,6 +23,8 @@ import { mapHsn, parseHsn } from '../lib/hsn.js';
 import { mapProductType, parseProductType, parseRate, CURRENT_GST_RATES } from '../lib/productTypes.js';
 import { defaultsForCategory } from '../lib/productTypeDefaults.js';
 import { ensureCatalogDefaults } from '../lib/catalogDefaults.js';
+import { syncSellerCollection } from '../lib/sellerCollection.js';
+import { collectionInfo } from '../lib/profile.js';
 import { getConnection, deleteProduct, logSync } from '../lib/shopify.js';
 
 const router = express.Router();
@@ -27,8 +32,22 @@ router.use(requireAuth, requireAdmin);
 
 router.get(
   '/dashboard',
-  asyncHandler(async (_req, res) => {
-    res.json(await adminDashboard());
+  asyncHandler(async (req, res) => {
+    const sellerId = Number(req.query.seller) || null;
+    const [base, analytics, sellerList] = await Promise.all([
+      adminDashboard(),
+      adminAnalytics({ from: req.query.from, to: req.query.to, sellerId }),
+      prisma.user.findMany({
+        where: { role: 'seller' },
+        select: { id: true, name: true, profile: { select: { businessName: true } } },
+        orderBy: { name: 'asc' },
+      }),
+    ]);
+    res.json({
+      ...base,
+      analytics,
+      sellers: sellerList.map((s) => ({ id: s.id, name: s.profile?.businessName || s.name })),
+    });
   }),
 );
 
@@ -308,16 +327,24 @@ router.get(
       include: { profile: true },
     });
 
+    const since30 = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
     const sellers = await Promise.all(
       users.map(async (user) => {
-        const [products, orders, earnings] = await Promise.all([
+        const live = { sellerId: user.id, order: { status: { notIn: ['cancelled', 'returned'] } } };
+        const [products, orders, earnings, recent, pending] = await Promise.all([
           prisma.product.count({ where: { sellerId: user.id, status: { not: 'archived' } } }),
           prisma.order.count({ where: { items: { some: { sellerId: user.id } } } }),
           prisma.orderItem.aggregate({
-            where: { sellerId: user.id, order: { status: { notIn: ['cancelled', 'returned'] } } },
-            _sum: { sellerPayout: true },
+            where: live,
+            _sum: { sellerPayout: true, lineSubtotal: true, taxAmount: true },
           }),
+          prisma.orderItem.aggregate({
+            where: { ...live, order: { ...live.order, placedAt: { gte: since30 } } },
+            _sum: { sellerPayout: true, lineSubtotal: true, taxAmount: true },
+          }),
+          prisma.payout.aggregate({ where: { sellerId: user.id, status: 'available' }, _sum: { amount: true } }),
         ]);
+        const sales = (agg) => round2(num(agg?._sum?.lineSubtotal) + num(agg?._sum?.taxAmount));
         return {
           id: user.id,
           name: user.name,
@@ -337,14 +364,88 @@ router.get(
           business_state: user.profile?.businessState || null,
           packing_kit_requested: user.profile?.packingKitRequested || false,
           completed_at: user.profile?.completedAt || null,
+          shopify_collection: user.profile ? collectionInfo(user.profile) : null,
           products,
           orders,
           net_earnings: num(earnings._sum.sellerPayout),
+          earnings_30d: num(recent?._sum?.sellerPayout),
+          sales_all: sales(earnings),
+          sales_30d: sales(recent),
+          pending_payout: num(pending?._sum?.amount),
+          last_active_at: user.lastActiveAt || null,
         };
       }),
     );
 
     res.json({ sellers });
+  }),
+);
+
+/**
+ * Make (or refresh) the seller's collection on mechitrakar.com: a smart
+ * collection of their vendor's products with logo, banner and description
+ * metafields. Normally runs by itself when a seller is approved.
+ */
+router.post(
+  '/sellers/shopify-collections',
+  asyncHandler(async (req, res) => {
+    const onlyMissing = req.body?.only_missing !== false;
+    const profiles = await prisma.sellerProfile.findMany({
+      where: {
+        status: 'complete',
+        user: { role: 'seller' },
+        ...(onlyMissing ? { shopifyCollectionId: null } : {}),
+      },
+      select: { userId: true, businessName: true },
+      orderBy: { completedAt: 'asc' },
+      take: 50,
+    });
+    const results = [];
+    for (const p of profiles) {
+      try {
+        const r = await syncSellerCollection(p.userId);
+        results.push({ seller_id: p.userId, ok: true, created: r.created, handle: r.collection.handle });
+      } catch (err) {
+        results.push({ seller_id: p.userId, ok: false, error: err.message });
+      }
+    }
+    res.json({ results, done: results.filter((r) => r.ok).length, failed: results.filter((r) => !r.ok).length });
+  }),
+);
+
+router.post(
+  '/sellers/:id/shopify-collection',
+  asyncHandler(async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) throw new ApiError(404, 'Seller not found.', 'NOT_FOUND');
+    const result = await syncSellerCollection(id);
+    const profile = await prisma.sellerProfile.findUnique({ where: { userId: id } });
+    res.json({ ...result, shopify_collection: collectionInfo(profile) });
+  }),
+);
+
+/**
+ * Open the seller's panel as that seller. The admin's own session stays in
+ * their browser and "Back to admin" returns to it. The seller session lasts
+ * 2 hours and is marked as the admin's, so bank details cannot be changed in it.
+ */
+router.post(
+  '/sellers/:id/login-as',
+  asyncHandler(async (req, res) => {
+    const id = Number(req.params.id);
+    const seller = Number.isInteger(id)
+      ? await prisma.user.findUnique({ where: { id }, include: { profile: { select: { status: true } } } })
+      : null;
+    if (!seller || seller.role !== 'seller') throw new ApiError(404, 'Seller not found.', 'NOT_FOUND');
+    if (seller.profile?.status === 'removed') {
+      throw new ApiError(409, 'This seller account is closed. Restore it first.', 'ACCOUNT_REMOVED');
+    }
+    console.log(`[admin] ${req.user.email} signed in as seller ${seller.email} (#${seller.id})`);
+    res.json({
+      token: signImpersonationToken(seller, req.user),
+      expires_in: IMPERSONATION_TTL,
+      seller: { id: seller.id, name: seller.name, email: seller.email },
+    });
   }),
 );
 
@@ -610,7 +711,6 @@ router.get(
   }),
 );
 
-const PAYOUT_HOLD_DAYS = Math.max(0, Number(process.env.PAYOUT_HOLD_DAYS ?? 7) || 0);
 
 router.patch(
   '/payouts/:id/pay',
@@ -628,12 +728,14 @@ router.patch(
         'PAYOUT_NOT_PAYABLE',
       );
     }
-    // Hold period after delivery covers returns and disputes.
-    const releaseAt = new Date(existing.createdAt.getTime() + PAYOUT_HOLD_DAYS * 86400000);
+    // Payouts are released after the return period + 2 working days from
+    // delivery (the payout row is created at delivery).
+    const { return_period_days: returnDays } = await loadSettings();
+    const releaseAt = payoutReleaseDate(existing.createdAt, returnDays);
     if (releaseAt > new Date() && overrideHold !== true) {
       throw new ApiError(
         409,
-        `This payout is on a ${PAYOUT_HOLD_DAYS}-day hold until ${releaseAt.toLocaleDateString('en-IN')}.`,
+        `This payout is on hold until ${releaseAt.toLocaleDateString('en-IN')} (${returnDays}-day return period + 2 working days after delivery).`,
         'PAYOUT_ON_HOLD',
         { release_at: releaseAt },
       );
@@ -695,6 +797,7 @@ const settingsPayload = (settings) => ({
   platform_fee_percent: num(settings?.platformFeePercent, 5),
   mechitrakar_shipping_fee: num(settings?.mechitrakarShippingFee, 79),
   free_shipping_threshold: num(settings?.freeShippingThreshold, 999),
+  return_period_days: settings?.returnPeriodDays ?? DEFAULT_RETURN_DAYS,
 });
 
 router.get(
@@ -721,18 +824,28 @@ router.put(
     if (!Number.isFinite(threshold) || threshold < 0) {
       throw new ApiError(400, 'Free shipping threshold must be 0 or more.', 'INVALID_THRESHOLD');
     }
+    // Optional so older admin pages that do not send it keep the saved value.
+    const returnDays =
+      body.return_period_days === undefined || body.return_period_days === ''
+        ? undefined
+        : Number(body.return_period_days);
+    if (returnDays !== undefined && (!Number.isInteger(returnDays) || returnDays < 0 || returnDays > 60)) {
+      throw new ApiError(400, 'Return period must be a whole number of days from 0 to 60.', 'INVALID_RETURN_DAYS');
+    }
     const settings = await prisma.platformSetting.upsert({
       where: { id: 1 },
       update: {
         platformFeePercent: pct,
         mechitrakarShippingFee: shipping,
         freeShippingThreshold: threshold,
+        ...(returnDays !== undefined ? { returnPeriodDays: returnDays } : {}),
       },
       create: {
         id: 1,
         platformFeePercent: pct,
         mechitrakarShippingFee: shipping,
         freeShippingThreshold: threshold,
+        ...(returnDays !== undefined ? { returnPeriodDays: returnDays } : {}),
       },
     });
     res.json({ ok: true, settings: settingsPayload(settings) });
