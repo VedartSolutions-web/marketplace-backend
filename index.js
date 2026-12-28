@@ -17,6 +17,8 @@ import customerRoutes from './routes/customers.js';
 import i18nRoutes from './routes/i18n.js';
 import { sellerBanners, adminBanners, publicBanners } from './routes/banners.js';
 import integrationRoutes from './routes/integrations.js';
+import inviteRoutes from './routes/invites.js';
+import packingKitRoutes from './routes/packingKits.js';
 import trackRoutes from './routes/track.js';
 import { ensureCatalogDefaults } from './lib/catalogDefaults.js';
 import { adminShopifyRouter, webhookRouter } from './routes/shopify.js';
@@ -165,6 +167,8 @@ app.use('/api/seller', sellerRoutes);
 app.use('/api/admin/shopify', adminShopifyRouter);
 app.use('/api/admin/customers', customerRoutes);
 app.use('/api/admin/banners', adminBanners);
+app.use('/api/admin/invites', inviteRoutes);
+app.use('/api/admin/packing-kits', packingKitRoutes);
 app.use('/api/admin', adminRoutes);
 // Public webhooks first: they authenticate with Shopify's HMAC, not a session.
 app.use('/api/shopify/webhooks', webhookRouter);

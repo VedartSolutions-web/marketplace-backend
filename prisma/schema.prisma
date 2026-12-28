@@ -37,6 +37,9 @@ model User {
   hsnCodes   HsnCode[]
   packagePresets PackagePreset[]
   banners        Banner[]
+  invitesSent    VendorInvite[] @relation("InviteSender")
+  invitesAccepted VendorInvite[] @relation("InviteAcceptedUser")
+  packingKits     PackingKitRequest[]
 
   @@map("users")
 }
@@ -280,6 +283,8 @@ model PlatformSetting {
   freeShippingThreshold  Decimal  @default(999) @map("free_shipping_threshold") @db.Decimal(10, 2)
   /// Days after delivery a customer can return; payouts are released this many days + 2 working days after delivery.
   returnPeriodDays       Int      @default(7) @map("return_period_days")
+  /// What the free packing kit contains, one item per line. Empty = the default list.
+  packingKitItems        String?  @map("packing_kit_items")
   updatedAt              DateTime @default(now()) @updatedAt @map("updated_at")
 
   @@map("platform_settings")
@@ -514,4 +519,66 @@ model UiTranslation {
 
   @@unique([lang, sourceHash])
   @@map("ui_translations")
+}
+
+/// An admin's email invitation for a vendor to join the marketplace.
+/// The link carries a random token; only its SHA-256 hash is stored.
+model VendorInvite {
+  id             Int       @id @default(autoincrement())
+  email          String
+  name           String?
+  businessName   String?   @map("business_name")
+  message        String?
+  tokenHash      String    @unique @map("token_hash")
+  /// pending | accepted | cancelled (expired = pending past expiresAt)
+  status         String    @default("pending")
+  expiresAt      DateTime  @map("expires_at")
+  sentCount      Int       @default(1) @map("sent_count")
+  lastSentAt     DateTime  @default(now()) @map("last_sent_at")
+  invitedById    Int?      @map("invited_by_id")
+  invitedBy      User?     @relation("InviteSender", fields: [invitedById], references: [id], onDelete: SetNull)
+  acceptedUserId Int?      @map("accepted_user_id")
+  acceptedUser   User?     @relation("InviteAcceptedUser", fields: [acceptedUserId], references: [id], onDelete: SetNull)
+  acceptedAt     DateTime? @map("accepted_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  @@index([email])
+  @@index([status])
+  @@map("vendor_invites")
+}
+
+/// Packing material sent to a seller: the free starter kit (one per seller)
+/// or a refill the admin approves.
+model PackingKitRequest {
+  id             Int       @id @default(autoincrement())
+  sellerId       Int       @map("seller_id")
+  seller         User      @relation(fields: [sellerId], references: [id], onDelete: Cascade)
+  /// starter | refill
+  kind           String    @default("starter")
+  /// requested (refill waiting for admin) | approved | packed | shipped | delivered | declined
+  status         String    @default("approved")
+  /// What was promised, as a list of item lines, saved when the request is made.
+  items          Json      @default("[]")
+  note           String?
+  shipName       String?   @map("ship_name")
+  shipPhone      String?   @map("ship_phone")
+  shipAddress    String?   @map("ship_address")
+  shipCity       String?   @map("ship_city")
+  shipState      String?   @map("ship_state")
+  shipPincode    String?   @map("ship_pincode")
+  courier        String?
+  trackingNumber String?   @map("tracking_number")
+  trackingUrl    String?   @map("tracking_url")
+  declineReason  String?   @map("decline_reason")
+  approvedAt     DateTime? @map("approved_at")
+  packedAt       DateTime? @map("packed_at")
+  shippedAt      DateTime? @map("shipped_at")
+  deliveredAt    DateTime? @map("delivered_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @default(now()) @updatedAt @map("updated_at")
+
+  @@index([sellerId])
+  @@index([status])
+  @@map("packing_kit_requests")
 }

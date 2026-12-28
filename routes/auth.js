@@ -16,6 +16,7 @@ import {
 import { validators, str, requireFields } from '../lib/validate.js';
 import { sendOtpEmail, isMailConfigured, sendWelcomeEmail, sendInBackground } from '../lib/mailer.js';
 import { mapProfile } from '../lib/profile.js';
+import { findOpenInvite } from '../lib/invites.js';
 
 const router = express.Router();
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -67,6 +68,71 @@ async function sessionPayload(user) {
     profileComplete: profile?.status === 'complete',
   };
 }
+
+// --- Vendor invitation -----------------------------------------------------
+// The link from an admin's invite email: /register?invite=TOKEN.
+router.get(
+  '/invite/:token',
+  asyncHandler(async (req, res) => {
+    const invite = await findOpenInvite(prisma, req.params.token);
+    res.json({
+      email: invite.email,
+      name: invite.name || '',
+      business_name: invite.businessName || '',
+      expires_at: invite.expiresAt,
+    });
+  }),
+);
+
+// Accept an invitation: create the seller account and sign in. The link was
+// sent to this email, so no verification code is needed.
+router.post(
+  '/register-invite',
+  asyncHandler(async (req, res) => {
+    const { token, name, password, confirmPassword } = req.body || {};
+    requireFields(req.body || {}, ['token', 'name', 'password', 'confirmPassword']);
+    const cleanName = str(name, 120);
+    validators.password(password);
+    if (String(password) !== String(confirmPassword)) {
+      throw new ApiError(400, 'Passwords do not match.', 'PASSWORD_MISMATCH');
+    }
+    const passwordHash = await hashPassword(password);
+
+    const user = await withTransaction(async (tx) => {
+      const invite = await findOpenInvite(tx, token);
+      const existing = await tx.user.findUnique({ where: { email: invite.email } });
+      if (existing?.emailVerifiedAt) {
+        throw new ApiError(409, 'An account with this email already exists. Please sign in.', 'EMAIL_TAKEN');
+      }
+      const now = new Date();
+      const account = existing
+        ? await tx.user.update({
+            where: { id: existing.id },
+            data: { name: cleanName, passwordHash, emailVerifiedAt: now, role: 'seller' },
+          })
+        : await tx.user.create({
+            data: { name: cleanName, email: invite.email, passwordHash, emailVerifiedAt: now },
+          });
+      await tx.sellerProfile.upsert({
+        where: { userId: account.id },
+        update: {},
+        create: { userId: account.id, ...(invite.businessName ? { businessName: invite.businessName } : {}) },
+      });
+      // Only one request can turn this invite from pending to accepted.
+      const claimed = await tx.vendorInvite.updateMany({
+        where: { id: invite.id, status: 'pending' },
+        data: { status: 'accepted', acceptedAt: now, acceptedUserId: account.id },
+      });
+      if (claimed.count !== 1) {
+        throw new ApiError(409, 'This invitation was already used. Sign in with your email and password.', 'INVITE_USED');
+      }
+      return account;
+    });
+
+    sendInBackground(sendWelcomeEmail({ to: user.email, name: user.name }));
+    res.status(201).json(await sessionPayload(user));
+  }),
+);
 
 // --- Register --------------------------------------------------------------
 router.post(

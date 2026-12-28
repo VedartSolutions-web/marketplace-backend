@@ -1,5 +1,5 @@
 import express from 'express';
-import { prisma, num, round2 } from '../db.js';
+import { prisma, num, round2, withTransaction } from '../db.js';
 import { asyncHandler, ApiError } from '../lib/http.js';
 import { requireAuth, requireCompleteProfile } from '../lib/auth.js';
 import { validators, str } from '../lib/validate.js';
@@ -24,6 +24,13 @@ import { GST_RATES, CURRENT_GST_RATES } from '../lib/productTypes.js';
 import { slugify } from '../lib/products.js';
 import { saveUploadedImage } from '../lib/uploads.js';
 import { syncSellerCollectionInBackground } from '../lib/sellerCollection.js';
+import {
+  assertShipTo,
+  currentKitItems,
+  mapKit,
+  sellerKitState,
+  shipToFromProfile,
+} from '../lib/packingKits.js';
 
 const router = express.Router();
 router.use(requireAuth);
@@ -536,26 +543,98 @@ router.get(
   }),
 );
 
+// ---- Packing kit ------------------------------------------------------------
+// One free starter kit per approved seller, sent to their pickup address.
+// After it, the seller can ask for a refill, which an admin approves.
+async function kitPayload(userId) {
+  const [profile, kits, items] = await Promise.all([
+    getOrCreateProfile(userId),
+    prisma.packingKitRequest.findMany({ where: { sellerId: userId }, orderBy: { createdAt: 'desc' } }),
+    currentKitItems(),
+  ]);
+  return { kits: kits.map(mapKit), kit_items: items, ...sellerKitState(profile, kits) };
+}
+
+router.get(
+  '/packing-kit',
+  asyncHandler(async (req, res) => {
+    res.json(await kitPayload(req.user.id));
+  }),
+);
+
 router.post(
   '/packing-kit',
   asyncHandler(async (req, res) => {
+    if (req.user.role === 'admin') throw new ApiError(400, 'Administrator accounts do not get packing kits.', 'NOT_SELLER');
     const profile = await getOrCreateProfile(req.user.id);
     if (profile.status !== 'complete') {
       throw new ApiError(403, 'Complete your profile to claim the free packing kit.', 'PROFILE_INCOMPLETE');
     }
-    const updated = await prisma.sellerProfile.update({
-      where: { userId: req.user.id },
-      data: {
-        packingKitRequested: true,
-        packingKitRequestedAt: profile.packingKitRequestedAt || new Date(),
-      },
+    const ship = shipToFromProfile(profile);
+    assertShipTo(ship);
+    const now = new Date();
+    await withTransaction(async (tx) => {
+      const existing = await tx.packingKitRequest.findFirst({
+        where: { sellerId: req.user.id, kind: 'starter', status: { not: 'declined' } },
+      });
+      if (existing) return; // already claimed: claiming again changes nothing
+      await tx.packingKitRequest.create({
+        data: {
+          sellerId: req.user.id,
+          kind: 'starter',
+          status: 'approved',
+          items: await currentKitItems(tx),
+          ...ship,
+          approvedAt: now,
+        },
+      });
+      await tx.sellerProfile.update({
+        where: { userId: req.user.id },
+        data: { packingKitRequested: true, packingKitRequestedAt: profile.packingKitRequestedAt || now },
+      });
     });
     const { profile: mapped, profileComplete } = await profileWithDefaults(req.user.id);
     res.json({
       ok: true,
-      profile: { ...mapped, packing_kit_requested_at: updated.packingKitRequestedAt },
+      profile: mapped,
       profileComplete,
-      message: 'Your free packing kit request is confirmed.',
+      ...(await kitPayload(req.user.id)),
+      message: 'Your free packing kit is confirmed. We will email you the tracking details when it ships.',
+    });
+  }),
+);
+
+router.post(
+  '/packing-kit/refill',
+  asyncHandler(async (req, res) => {
+    if (req.user.role === 'admin') throw new ApiError(400, 'Administrator accounts do not get packing kits.', 'NOT_SELLER');
+    const profile = await getOrCreateProfile(req.user.id);
+    const kits = await prisma.packingKitRequest.findMany({ where: { sellerId: req.user.id } });
+    const state = sellerKitState(profile, kits);
+    if (!state.can_request_refill) {
+      throw new ApiError(
+        409,
+        state.can_claim
+          ? 'Claim your free starter kit first.'
+          : state.open_request_id
+            ? 'You already have a packing kit request in progress.'
+            : 'Complete your profile to request packing material.',
+        'REFILL_NOT_ALLOWED',
+      );
+    }
+    const note = str(req.body?.note, 500);
+    if (!note || note.length < 3) {
+      throw new ApiError(400, 'Tell us what you need, for example "50 medium mailers and 2 rolls of tape".', 'VALIDATION');
+    }
+    const ship = shipToFromProfile(profile);
+    assertShipTo(ship);
+    await prisma.packingKitRequest.create({
+      data: { sellerId: req.user.id, kind: 'refill', status: 'requested', items: [], note, ...ship },
+    });
+    res.status(201).json({
+      ok: true,
+      ...(await kitPayload(req.user.id)),
+      message: 'Refill requested. We will email you once it is approved.',
     });
   }),
 );
