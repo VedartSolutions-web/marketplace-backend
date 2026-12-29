@@ -19,6 +19,7 @@ import { sellerBanners, adminBanners, publicBanners } from './routes/banners.js'
 import integrationRoutes from './routes/integrations.js';
 import inviteRoutes from './routes/invites.js';
 import packingKitRoutes from './routes/packingKits.js';
+import publicInfoRoutes from './routes/publicInfo.js';
 import trackRoutes from './routes/track.js';
 import { ensureCatalogDefaults } from './lib/catalogDefaults.js';
 import { adminShopifyRouter, webhookRouter } from './routes/shopify.js';
@@ -176,6 +177,7 @@ app.use('/api/integrations', integrationRoutes);
 app.use('/api/track', trackRoutes);
 // Read by mechitrakar.com to show approved seller banners.
 app.use('/api/public/banners', publicBanners);
+app.use('/api/public/marketplace', publicInfoRoutes);
 
 app.use('/api', notFoundHandler);
 
