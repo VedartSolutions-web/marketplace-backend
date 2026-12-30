@@ -128,14 +128,17 @@ app.use(
     limit: 600,
     standardHeaders: true,
     legacyHeaders: false,
-    skip: (req) => req.path.startsWith('/shopify/webhooks') || req.path.startsWith('/integrations'),
+    skip: (req) =>
+      req.path.startsWith('/shopify/webhooks') || req.path.startsWith('/integrations') || req.path.startsWith('/uploads/'),
     message: { error: 'Too many requests. Slow down a little.', code: 'RATE_LIMITED' },
   }),
 );
 
-// Uploaded product images. Long cache: filenames are unique per upload.
+// Uploaded images and videos. Long cache: filenames are unique per upload.
+// Also served under /api/uploads, which reaches the API on hosting that only
+// forwards /api to it (the seller panel and the API share one domain).
 app.use(
-  '/uploads',
+  ['/uploads', '/api/uploads'],
   express.static(path.join(uploadDir), { maxAge: '30d', immutable: true, index: false }),
 );
 

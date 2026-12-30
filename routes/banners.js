@@ -4,7 +4,7 @@ import path from 'node:path';
 import { prisma } from '../db.js';
 import { ApiError, asyncHandler } from '../lib/http.js';
 import { requireAuth, requireAdmin, requireCompleteProfile } from '../lib/auth.js';
-import { saveUploadedImage, uploadDir, publicOrigin } from '../lib/uploads.js';
+import { saveUploadedImage, uploadDir, publicUploadUrl } from '../lib/uploads.js';
 import { getConnection, shopifyRequest } from '../lib/shopify.js';
 import { sendBannerReviewedEmail, sendInBackground } from '../lib/mailer.js';
 import { syncSellerCollectionInBackground } from '../lib/sellerCollection.js';
@@ -22,7 +22,7 @@ const touchesCollection = (before, after = null) =>
  */
 const MAX_BANNERS_PER_SELLER = 10;
 
-const absolute = (p) => (p ? `${publicOrigin()}${p}` : null);
+const absolute = (p) => (p ? publicUploadUrl(p) : null);
 
 export function mapBanner(b) {
   return {
@@ -57,7 +57,8 @@ function ownBannerImage(value, label, required) {
     if (required) throw new ApiError(400, `Upload the ${label}.`, 'VALIDATION');
     return null;
   }
-  const rel = p.startsWith('http') ? (() => { try { return new URL(p).pathname; } catch { return ''; } })() : p;
+  let rel = p.startsWith('http') ? (() => { try { return new URL(p).pathname; } catch { return ''; } })() : p;
+  if (rel.startsWith('/api/uploads/')) rel = rel.slice(4);
   if (!/^\/uploads\/banners\/[A-Za-z0-9._-]+$/.test(rel)) throw new ApiError(400, `The ${label} must be uploaded here.`, 'VALIDATION');
   if (!existsSync(path.join(uploadDir, rel.slice('/uploads/'.length)))) {
     throw new ApiError(400, `The ${label} could not be found. Upload it again.`, 'VALIDATION');

@@ -327,7 +327,7 @@ adminShopifyRouter.post(
     if (!baseUrl || !/^https?:\/\//.test(baseUrl)) {
       throw new ApiError(
         400,
-        'Enter the public https URL of this API, e.g. https://shop.mechitrakar.com.',
+        'Enter the public https URL of this API, e.g. https://mechitrakar.com.',
         'INVALID_BASE_URL',
       );
     }

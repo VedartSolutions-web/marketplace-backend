@@ -18,7 +18,6 @@ function integrationKeyMatches(provided) {
 const router = express.Router();
 
 /**
- * Order intake for shop.mechitrakar.com.
  *
  * Accepts a Shopify order payload (or a simplified equivalent) and routes each
  * line to the seller who owns the SKU. Authenticate with the x-api-key header
