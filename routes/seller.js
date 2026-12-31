@@ -2,7 +2,7 @@ import express from 'express';
 import { prisma, num, round2, withTransaction } from '../db.js';
 import { asyncHandler, ApiError } from '../lib/http.js';
 import { requireAuth, requireCompleteProfile } from '../lib/auth.js';
-import { validators, str } from '../lib/validate.js';
+import { validators, str, checkPanConsistency } from '../lib/validate.js';
 import { loadSettings } from '../lib/orders.js';
 import { OPEN_STATUSES } from '../lib/orderStatus.js';
 import { mapProfile, PROFILE_FIELD_MAP, PROFILE_REVERSE_MAP } from '../lib/profile.js';
@@ -51,7 +51,6 @@ const COMPLETION_REQUIRED = [
   'business_name', 'business_type', 'pan',
   'business_address', 'business_city', 'business_state', 'business_pincode',
   'seller_name', 'seller_phone',
-  'pickup_address', 'pickup_city', 'pickup_state', 'pickup_pincode', 'pickup_phone',
   'shipping_partner',
   'bank_account_name', 'bank_account_number', 'bank_ifsc',
 ];
@@ -234,13 +233,14 @@ router.put(
       }
     }
 
-    if ('shipping_mode' in body) {
-      updates.shippingMode = validators.oneOf(
-        body.shipping_mode,
-        ['seller', 'mechitrakar'],
-        'Shipping mode',
-      );
-    }
+    updates.shippingMode = 'seller';
+    const pick = (camel) => (camel in updates ? updates[camel] : existing[camel]);
+    updates.pickupContactName = pick('sellerName') || pick('businessName') || null;
+    updates.pickupAddress = pick('businessAddress');
+    updates.pickupCity = pick('businessCity');
+    updates.pickupState = pick('businessState');
+    updates.pickupPincode = pick('businessPincode');
+    updates.pickupPhone = pick('sellerPhone');
 
     Object.assign(updates, await shippingPartnerUpdates(body, existing, userId));
 
@@ -331,6 +331,13 @@ router.put(
       if (!existing.panDocPath) {
         throw new ApiError(400, 'Upload a copy of your PAN card. It is required.', 'PAN_DOCUMENT_REQUIRED');
       }
+
+      checkPanConsistency({
+        pan: mergedPan,
+        businessType: 'businessType' in updates ? updates.businessType : existing.businessType,
+        gstin: mergedGstin,
+      });
+
       if (mergedGstin && !hasGstDoc) {
         throw new ApiError(
           400,
@@ -449,6 +456,55 @@ router.put(
       refreshCollection(profile, 'description');
     }
     res.json(await profileWithDefaults(req.user.id));
+  }),
+);
+
+router.get(
+  '/shopify-prefill',
+  asyncHandler(async (req, res) => {
+    const none = { found: false };
+    if (req.user.role === 'admin') return res.json(none);
+    const user = await prisma.user.findUnique({ where: { id: req.user.id }, select: { email: true } });
+    const email = String(user?.email || '').trim().toLowerCase();
+    if (!email || /['"\\]/.test(email)) return res.json(none);
+    try {
+      const { getConnection, shopifyRequest } = await import('../lib/shopify.js');
+      const connection = await getConnection();
+      if (!connection) return res.json(none);
+      const data = await shopifyRequest(
+        connection,
+        `query SellerPrefill($query: String!) {
+          customers(first: 1, query: $query) {
+            nodes {
+              firstName lastName
+              defaultEmailAddress { emailAddress }
+              defaultPhoneNumber { phoneNumber }
+              defaultAddress { address1 address2 city province zip phone company }
+            }
+          }
+        }`,
+        { query: `email:'${email}'` },
+      );
+      const c = data?.customers?.nodes?.[0];
+      if (!c || String(c.defaultEmailAddress?.emailAddress || '').toLowerCase() !== email) return res.json(none);
+      const a = c.defaultAddress || {};
+      const digits = (v) => String(v || '').replace(/\D/g, '').slice(-10);
+      const phone = digits(c.defaultPhoneNumber?.phoneNumber) || digits(a.phone);
+      const zip = String(a.zip || '').replace(/\s/g, '');
+      res.json({
+        found: true,
+        seller_name: [c.firstName, c.lastName].filter(Boolean).join(' ').trim(),
+        seller_phone: /^[6-9][0-9]{9}$/.test(phone) ? phone : '',
+        business_name: a.company || '',
+        business_address: [a.address1, a.address2].filter(Boolean).join(', '),
+        business_city: a.city || '',
+        business_state: a.province || '',
+        business_pincode: /^[1-9][0-9]{5}$/.test(zip) ? zip : '',
+      });
+    } catch (err) {
+      console.warn('[prefill] Shopify customer lookup failed:', err.message);
+      res.json(none);
+    }
   }),
 );
 
