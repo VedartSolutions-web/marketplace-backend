@@ -20,6 +20,7 @@ import integrationRoutes from './routes/integrations.js';
 import inviteRoutes from './routes/invites.js';
 import packingKitRoutes from './routes/packingKits.js';
 import publicInfoRoutes from './routes/publicInfo.js';
+import { startTrackingSync, stopTrackingSync } from './lib/trackingSync.js';
 import trackRoutes from './routes/track.js';
 import { ensureCatalogDefaults } from './lib/catalogDefaults.js';
 import { adminShopifyRouter, webhookRouter } from './routes/shopify.js';
@@ -202,11 +203,13 @@ const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`[api] Mechitrakar marketplace API listening on http://0.0.0.0:${PORT}`);
   ensureCatalogDefaults().catch((err) => console.error('[catalog] could not load starter lists:', err.message));
   startShopifyPoller();
+  startTrackingSync();
 });
 
 function shutdown(signal) {
   console.log(`[api] ${signal} received, shutting down`);
   stopShopifyPoller();
+  stopTrackingSync();
   server.close(() => {
     disconnect().finally(() => process.exit(0));
   });
