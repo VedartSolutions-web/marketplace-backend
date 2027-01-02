@@ -29,6 +29,7 @@ import { normaliseShopDomain } from './lib/shopify.js';
 import { prisma, disconnect } from './db.js';
 import { uploadDir } from './lib/uploads.js';
 import { startShopifyPoller, stopShopifyPoller } from './lib/shopifyPoller.js';
+import { startProductPoller, stopProductPoller } from './lib/productPull.js';
 
 dotenv.config();
 
@@ -203,12 +204,14 @@ const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`[api] Mechitrakar marketplace API listening on http://0.0.0.0:${PORT}`);
   ensureCatalogDefaults().catch((err) => console.error('[catalog] could not load starter lists:', err.message));
   startShopifyPoller();
+  startProductPoller();
   startTrackingSync();
 });
 
 function shutdown(signal) {
   console.log(`[api] ${signal} received, shutting down`);
   stopShopifyPoller();
+  stopProductPoller();
   stopTrackingSync();
   server.close(() => {
     disconnect().finally(() => process.exit(0));

@@ -26,6 +26,7 @@ import {
   deleteProduct,
   deleteVariants,
   fetchMetafieldDefinitions,
+  fetchProductStates,
   logSync,
 } from '../lib/shopify.js';
 
@@ -34,6 +35,50 @@ router.use(requireAuth);
 
 
 export { mapProduct, slugify, productData };
+
+// Fresh Shopify status and stock for the seller's list, at most once a minute
+// per seller. Stock counted down by Shopify sales comes back to our catalogue,
+// unless the seller changed the number here and it has not been sent yet.
+const stateChecks = new Map();
+async function refreshShopifyStates(sellerId, products) {
+  const linked = products.filter((p) => p.shopifyProductId);
+  if (!linked.length) return products;
+  const last = stateChecks.get(sellerId) || 0;
+  if (Date.now() - last < 60 * 1000) return products;
+  stateChecks.set(sellerId, Date.now());
+  let states;
+  try {
+    const connection = await getConnection();
+    if (!connection) return products;
+    states = await fetchProductStates(connection, linked.map((p) => p.shopifyProductId));
+  } catch (err) {
+    console.warn(`[shopify] status refresh for seller ${sellerId} failed: ${err.message}`);
+    return products;
+  }
+  const out = [];
+  for (const product of products) {
+    const state = product.shopifyProductId ? states.get(product.shopifyProductId) : null;
+    if (!state) {
+      out.push(product);
+      continue;
+    }
+    const data = {};
+    if (state.status && state.status !== product.shopifyStatus) data.shopifyStatus = state.status;
+    const qty = product.shopifyVariantId ? state.stock.get(product.shopifyVariantId) : undefined;
+    const untouched = product.shopifyStock === null || product.shopifyStock === undefined || product.shopifyStock === product.stock;
+    if (qty !== undefined && untouched && (qty !== product.stock || product.shopifyStock !== qty)) {
+      data.stock = Math.max(0, qty);
+      data.shopifyStock = qty;
+    }
+    if (Object.keys(data).length) {
+      await prisma.product.update({ where: { id: product.id }, data });
+      out.push({ ...product, ...data });
+    } else {
+      out.push(product);
+    }
+  }
+  return out;
+}
 
 router.get(
   '/',
@@ -61,7 +106,8 @@ router.get(
       orderBy: [{ createdAt: 'desc' }],
       include: { category: { select: { name: true } } },
     });
-    res.json({ products: products.map(mapProduct) });
+    const fresh = await refreshShopifyStates(req.user.id, products);
+    res.json({ products: fresh.map(mapProduct) });
   }),
 );
 
@@ -385,6 +431,8 @@ function resolveVariants(body) {
         price,
         compareAt,
         stock: validators.int(raw.stock ?? 0, `Stock for ${values.join(' / ')}`, { min: 0, max: 1000000 }),
+        // Optional photo for this variant (an uploaded file or https link).
+        image: raw.image ? normalizeImages([raw.image], null, 1)[0] || null : null,
         // Weight is required: couriers price shipping by it.
         weight: validators.int(raw.weight_grams, `Weight for ${values.join(' / ')}`, { min: 1, max: 100000 }),
       };
@@ -502,6 +550,7 @@ router.post(
               weightGrams: v.weight,
               optionNames: names,
               optionValues: v.values,
+              variantImage: v.image,
               status,
             }),
           }),
@@ -676,6 +725,7 @@ router.put(
           weightGrams: v.weight,
           optionNames: names,
           optionValues: v.values,
+          variantImage: v.image,
           status,
           shopifyProductId: shopifyProductId || null,
         });

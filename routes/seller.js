@@ -10,6 +10,15 @@ import { fetchOrders } from '../lib/orderQueries.js';
 import { adminDashboard } from '../lib/dashboard.js';
 import { sendProfileCompleteEmail, sendInBackground } from '../lib/mailer.js';
 import { lookupIfsc } from '../lib/ifsc.js';
+import rateLimit from 'express-rate-limit';
+import {
+  assertGstinFormat,
+  gstVerificationEnabled,
+  isActiveGstStatus,
+  lookupGstin,
+  verificationColumns,
+  CLEAR_VERIFICATION,
+} from '../lib/gstin.js';
 import { findUsableHsn, hsnSnapshot } from '../lib/hsn.js';
 import { saveSellerDocument, deleteSellerDocument, sendSellerDocument, DOCUMENT_KINDS } from '../lib/documents.js';
 import {
@@ -233,6 +242,9 @@ router.put(
       }
     }
 
+    // Sellers always ship their own orders, from their registered business
+    // address: the pickup address is kept as a copy of it for couriers,
+    // packing kits and order documents.
     updates.shippingMode = 'seller';
     const pick = (camel) => (camel in updates ? updates[camel] : existing[camel]);
     updates.pickupContactName = pick('sellerName') || pick('businessName') || null;
@@ -331,13 +343,11 @@ router.put(
       if (!existing.panDocPath) {
         throw new ApiError(400, 'Upload a copy of your PAN card. It is required.', 'PAN_DOCUMENT_REQUIRED');
       }
-
       checkPanConsistency({
         pan: mergedPan,
         businessType: 'businessType' in updates ? updates.businessType : existing.businessType,
         gstin: mergedGstin,
       });
-
       if (mergedGstin && !hasGstDoc) {
         throw new ApiError(
           400,
@@ -345,6 +355,32 @@ router.put(
           'GST_DOCUMENT_REQUIRED',
         );
       }
+    }
+    // ---- GSTIN must be registered and active on the GST network. A number
+    // already checked is not looked up again (each lookup costs a credit). If
+    // the GST service is down the GSTIN is saved unchecked.
+    if (mergedGstin && gstVerificationEnabled() && (markingComplete || 'gstin' in body)) {
+      let check = null;
+      if (existing.gstVerifiedGstin === mergedGstin) {
+        check = { found: true, status: existing.gstStatus, active: isActiveGstStatus(existing.gstStatus) };
+      } else {
+        check = await lookupGstin(mergedGstin);
+        if (check.found) Object.assign(updates, verificationColumns(check));
+      }
+      if (check.found === false) {
+        throw new ApiError(400, 'This GSTIN is not registered on the GST portal. Check it against your GST certificate.', 'GSTIN_NOT_FOUND', { field: 'gstin' });
+      }
+      if (check.found && !check.active) {
+        throw new ApiError(
+          400,
+          `This GSTIN is ${String(check.status || 'not active').toLowerCase()} on the GST portal. Only an active GSTIN can be used. Remove it if you are no longer GST registered.`,
+          'GSTIN_NOT_ACTIVE',
+          { field: 'gstin' },
+        );
+      }
+    }
+    if (gstinCleared) {
+      Object.assign(updates, CLEAR_VERIFICATION);
     }
     if (gstinCleared) {
       // No GSTIN any more: the old certificate no longer applies.
@@ -459,6 +495,10 @@ router.put(
   }),
 );
 
+// ---- Prefill from mechitrakar.com ---------------------------------------------
+// If the seller already shops on mechitrakar.com with the same email, offer
+// the name, phone and address from that customer account. Only the signed-in
+// seller's own email is looked up, and nothing is saved until they save.
 router.get(
   '/shopify-prefill',
   asyncHandler(async (req, res) => {
@@ -486,6 +526,7 @@ router.get(
         { query: `email:'${email}'` },
       );
       const c = data?.customers?.nodes?.[0];
+      // Double-check the email really matches before sharing anything.
       if (!c || String(c.defaultEmailAddress?.emailAddress || '').toLowerCase() !== email) return res.json(none);
       const a = c.defaultAddress || {};
       const digits = (v) => String(v || '').replace(/\D/g, '').slice(-10);
@@ -514,6 +555,67 @@ router.get(
   '/ifsc/:code',
   asyncHandler(async (req, res) => {
     res.json({ ifsc: await lookupIfsc(req.params.code) });
+  }),
+);
+
+// Checks a GSTIN on the GST network (gstinapi.in) and returns the registered
+// name, status and address. The result is kept on the profile, so checking the
+// same number again is free. Limited per seller, since each lookup costs a credit.
+const gstVerifyLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  limit: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => `gst-verify:${req.user.id}`,
+  validate: false,
+  message: { error: 'Too many GSTIN checks. Please try again in an hour.', code: 'RATE_LIMITED' },
+});
+
+router.post(
+  '/gst/verify',
+  gstVerifyLimiter,
+  asyncHandler(async (req, res) => {
+    if (req.user.role === 'admin') {
+      throw new ApiError(400, 'Administrator accounts do not have a seller profile.', 'NOT_SELLER');
+    }
+    const gstin = assertGstinFormat(req.body?.gstin);
+    if (!gstVerificationEnabled()) return res.json({ enabled: false });
+
+    const existing = await getOrCreateProfile(req.user.id);
+    const pan = String(req.body?.pan || existing.pan || '').trim().toUpperCase();
+    if (/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(pan) && gstin.slice(2, 12) !== pan) {
+      throw new ApiError(400, 'Your GSTIN must contain your PAN (characters 3 to 12). Check both numbers.', 'GSTIN_PAN_MISMATCH');
+    }
+
+    if (existing.gstVerifiedGstin === gstin) {
+      return res.json({
+        enabled: true,
+        found: true,
+        cached: true,
+        gstin,
+        legal_name: existing.gstLegalName,
+        trade_name: existing.gstTradeName,
+        status: existing.gstStatus,
+        active: isActiveGstStatus(existing.gstStatus),
+        address: existing.gstRegisteredAddress,
+        verified_at: existing.gstVerifiedAt,
+      });
+    }
+
+    const result = await lookupGstin(gstin);
+    if (result.unavailable) {
+      throw new ApiError(
+        503,
+        'GSTIN check is not available right now. You can still save your profile; the number will be checked later.',
+        'GST_CHECK_UNAVAILABLE',
+      );
+    }
+    if (!result.found) {
+      throw new ApiError(404, 'This GSTIN is not registered on the GST portal. Check it against your GST certificate.', 'GSTIN_NOT_FOUND');
+    }
+    const saved = verificationColumns(result);
+    await prisma.sellerProfile.update({ where: { userId: req.user.id }, data: saved });
+    res.json({ enabled: true, ...result, verified_at: saved.gstVerifiedAt });
   }),
 );
 

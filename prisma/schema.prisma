@@ -173,6 +173,14 @@ model SellerProfile {
   gstDocPath        String?   @map("gst_doc_path")
   gstDocName        String?   @map("gst_doc_name")
   gstDocUploadedAt  DateTime? @map("gst_doc_uploaded_at")
+  // GSTIN checked on the GST network (gstinapi.in). Applies only while
+  // gstVerifiedGstin equals gstin.
+  gstVerifiedGstin     String?   @map("gst_verified_gstin")
+  gstVerifiedAt        DateTime? @map("gst_verified_at")
+  gstLegalName         String?   @map("gst_legal_name")
+  gstTradeName         String?   @map("gst_trade_name")
+  gstStatus            String?   @map("gst_status")
+  gstRegisteredAddress String?   @map("gst_registered_address")
 
   // Step 5 — category wise default GST rates: { "<category_id>": 18 }
   gstDefaults Json @default("{}") @map("gst_defaults")
@@ -240,6 +248,8 @@ model Product {
   // optionValues (e.g. ["S","Blue"]) is this row's value for each option.
   optionNames    String[] @default([]) @map("option_names")
   optionValues   String[] @default([]) @map("option_values")
+  // Photo for this variant (one of the uploaded files or an https link).
+  variantImage   String?  @map("variant_image")
   // Shopify metafields [{ namespace, key, type, value }], same on every row.
   metafields     Json?
   // HSN copied from the seller's default for the category when the product is created.
@@ -254,6 +264,11 @@ model Product {
   shopifyVariantId String?   @map("shopify_variant_id")
   shopifySyncedAt  DateTime? @map("shopify_synced_at")
   shopifyLastError String?   @map("shopify_last_error")
+  // Stock last sent to Shopify: a save sends stock only when the seller changed
+  // it, so sales counted by Shopify are never overwritten by an old number.
+  shopifyStock     Int?      @map("shopify_stock")
+  // Product status in Shopify (active, draft, unlisted, archived), last seen.
+  shopifyStatus    String?   @map("shopify_status")
   /// When the listing went live on a Shopify sales channel. Null while the
   /// product only exists in the store admin (sellers create unpublished rows).
   shopifyPublishedAt DateTime? @map("shopify_published_at")

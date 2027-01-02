@@ -1,4 +1,5 @@
 import express from 'express';
+import { queueProductPull } from '../lib/productPull.js';
 import { prisma } from '../db.js';
 import { asyncHandler, ApiError } from '../lib/http.js';
 import { requireAuth, requireAdmin } from '../lib/auth.js';
@@ -327,7 +328,7 @@ adminShopifyRouter.post(
     if (!baseUrl || !/^https?:\/\//.test(baseUrl)) {
       throw new ApiError(
         400,
-        'Enter the public https URL of this API, e.g. https://mechitrakar.com.',
+        'Enter the public https URL of this API, e.g. https://shop.mechitrakar.com.',
         'INVALID_BASE_URL',
       );
     }
@@ -421,5 +422,38 @@ webhookRouter.post(
       // Non-2xx makes Shopify retry the delivery.
       return res.status(500).json({ ok: false, error: 'Processing failed, please retry.' });
     }
+  }),
+);
+
+// Products changed or deleted in Shopify admin: update the seller's copy.
+// Answers at once; the product is read from Shopify a few seconds later.
+webhookRouter.post(
+  '/products',
+  asyncHandler(async (req, res) => {
+    const connection = await getConnection();
+    if (!connection) return res.status(200).json({ ok: true, ignored: 'shopify_not_configured' });
+    const secret = connection.webhookSecret;
+    if (!secret) {
+      console.warn('[shopify] product webhook received but SHOPIFY_WEBHOOK_SECRET is not set');
+      return res.status(200).json({ ok: true, ignored: 'no_webhook_secret' });
+    }
+    const rawBody = req.rawBody || (Buffer.isBuffer(req.body) ? req.body : null);
+    if (!rawBody || !verifyWebhookHmac(rawBody, req.headers['x-shopify-hmac-sha256'], secret)) {
+      throw new ApiError(401, 'Webhook signature could not be verified.', 'BAD_HMAC');
+    }
+    const shopDomain = String(req.headers['x-shopify-shop-domain'] || connection.shopDomain);
+    if (shopDomain && shopDomain !== connection.shopDomain) {
+      throw new ApiError(403, 'This webhook is for a different Marketplace store.', 'WRONG_SHOP');
+    }
+    let payload;
+    try {
+      payload = JSON.parse(rawBody.toString('utf8'));
+    } catch {
+      throw new ApiError(400, 'Webhook payload was not valid JSON.', 'BAD_PAYLOAD');
+    }
+    const topic = String(req.headers['x-shopify-topic'] || 'products/update');
+    const id = payload.admin_graphql_api_id || (payload.id ? `gid://shopify/Product/${payload.id}` : null);
+    queueProductPull(id, { deleted: topic === 'products/delete' });
+    res.status(200).json({ ok: true });
   }),
 );

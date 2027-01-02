@@ -25,6 +25,7 @@ import { defaultsForCategory } from '../lib/productTypeDefaults.js';
 import { ensureCatalogDefaults } from '../lib/catalogDefaults.js';
 import { syncSellerCollection } from '../lib/sellerCollection.js';
 import { collectionInfo } from '../lib/profile.js';
+import { verificationInfo } from '../lib/gstin.js';
 import { getConnection, deleteProduct, logSync } from '../lib/shopify.js';
 
 const router = express.Router();
@@ -358,6 +359,7 @@ router.get(
           pan: user.profile?.pan || null,
           has_pan_document: Boolean(user.profile?.panDocPath),
           has_gst_document: Boolean(user.profile?.gstDocPath),
+          gst_verification: user.profile ? verificationInfo(user.profile) : null,
           seller_phone: user.profile?.sellerPhone || null,
           shipping_mode: user.profile?.shippingMode || 'seller',
           business_city: user.profile?.businessCity || null,
