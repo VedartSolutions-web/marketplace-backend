@@ -1,4 +1,5 @@
 import express from 'express';
+import { pullShopifyProduct } from '../lib/productPull.js';
 import { prisma, num } from '../db.js';
 import { asyncHandler, ApiError } from '../lib/http.js';
 import { requireAuth, requireCompleteProfile } from '../lib/auth.js';
@@ -261,6 +262,22 @@ router.get(
       include: { category: { select: { name: true } } },
     });
     if (!product) throw new ApiError(404, 'Product not found.', 'NOT_FOUND');
+    // Opening the form reads the product from Shopify first, so edits made in
+    // Shopify admin (metafields, SEO, prices…) are what the seller sees.
+    if (product.shopifyProductId && req.query.fresh !== '0') {
+      try {
+        const connection = await getConnection();
+        if (connection) {
+          const pulled = await Promise.race([
+            pullShopifyProduct(connection, product.shopifyProductId),
+            new Promise((resolve) => setTimeout(() => resolve(null), 8000)),
+          ]);
+          if (pulled?.changed) Object.assign(product, await prisma.product.findUnique({ where: { id: product.id }, include: { category: { select: { name: true } } } }));
+        }
+      } catch (err) {
+        console.warn(`[shopify] could not refresh product ${product.id} from Shopify: ${err.message}`);
+      }
+    }
     // Variant products: return every row of the group so the form can edit them together.
     let variants = [];
     if (product.optionNames?.length) {
@@ -478,6 +495,12 @@ async function sellerVendor(sellerId) {
   return str(profile?.shopifyVendor || profile?.businessName, 120);
 }
 
+/** Search engine listing: blank uses the product title and description. */
+const seoFields = (body) => ({
+  seoTitle: str(body.seo_title, 255),
+  seoDescription: str(body.seo_description, 320),
+});
+
 const shared = (body, category, gstRate, images, metafields, hsn = null, type = null) => ({
   hsnCode: hsn?.code,
   hsnDescription: hsn?.description,
@@ -489,6 +512,7 @@ const shared = (body, category, gstRate, images, metafields, hsn = null, type = 
   // Shopify "Product type": the seller's text, else the chosen type's name.
   productType: str(body.product_type, 120) || type?.name || null,
   tags: str(body.tags, 500),
+  ...seoFields(body),
   gstRate,
   images,
   videoUrl: resolveVideo(body),
@@ -599,6 +623,7 @@ router.post(
         vendor: await sellerVendor(req.user.id),
         productType: str(body.product_type, 120) || type?.name || null,
         tags: str(body.tags, 500),
+        ...seoFields(body),
         sku,
         price,
         compareAtPrice: compareAt,
@@ -772,6 +797,7 @@ router.put(
         vendor: await sellerVendor(req.user.id),
         productType: str(merged.product_type, 120) || type?.name || null,
         tags: str(merged.tags, 500),
+        ...seoFields(merged),
         sku: str(merged.sku, 80),
         price,
         compareAtPrice:

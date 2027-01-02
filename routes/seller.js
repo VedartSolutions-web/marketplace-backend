@@ -817,10 +817,10 @@ router.get(
           status: { in: OPEN_STATUSES },
         },
       }),
-      prisma.product.groupBy({
-        by: ['status'],
+      // Every variant is its own row; the rows of one product share a handle.
+      prisma.product.findMany({
         where: { sellerId },
-        _count: { _all: true },
+        select: { id: true, status: true, handle: true, optionNames: true },
       }),
       prisma.payout.groupBy({ by: ['status'], where: { sellerId }, _sum: { amount: true } }),
       prisma.order.findMany({
@@ -837,9 +837,19 @@ router.get(
       ? await fetchOrders({ sellerId, limit: 5 })
       : [];
 
-    const totalProducts = productStats.reduce((sum, row) => sum + row._count._all, 0);
-    const activeProducts =
-      productStats.find((row) => row.status === 'active')?._count._all || 0;
+        // Count products, not variants: a product with 6 variants counts once. It is
+    // active when any of its variants is; archived ones are left out, as in the
+    // Products list.
+    const groups = new Map();
+    for (const row of productStats) {
+      const key = row.optionNames?.length && row.handle ? `h:${row.handle}` : `p:${row.id}`;
+      const statuses = groups.get(key) || new Set();
+      statuses.add(row.status);
+      groups.set(key, statuses);
+    }
+    const listed = [...groups.values()].filter((statuses) => [...statuses].some((st) => st !== 'archived'));
+    const totalProducts = listed.length;
+    const activeProducts = listed.filter((statuses) => statuses.has('active')).length;
     const payoutSum = (status) =>
       num(payoutGroups.find((group) => group.status === status)?._sum.amount);
 

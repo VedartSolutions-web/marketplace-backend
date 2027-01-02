@@ -250,6 +250,9 @@ model Product {
   optionValues   String[] @default([]) @map("option_values")
   // Photo for this variant (one of the uploaded files or an https link).
   variantImage   String?  @map("variant_image")
+  // Search engine listing (Shopify "SEO"), same on every row of a product.
+  seoTitle       String?  @map("seo_title")
+  seoDescription String?  @map("seo_description")
   // Shopify metafields [{ namespace, key, type, value }], same on every row.
   metafields     Json?
   // HSN copied from the seller's default for the category when the product is created.
